@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { clock } from '../browser/clock.ts';
-import { resolveHeaders, type HeadersProvider } from '../browser/task.ts';
-import { BlobError } from '../shared/errors.ts';
+import { fromRouteStatus, resolveHeaders, type HeadersProvider } from '../browser/task.ts';
+import { BlobError, USER_MESSAGE, aboutFile } from '../shared/errors.ts';
 import { protocolOf } from '../shared/protocol.ts';
 import type { ServedConstraints, WireConstraintsResponse } from '../shared/types.ts';
 import { overLimit } from '../shared/units.ts';
@@ -54,7 +54,7 @@ async function fetchFacts(route: string, headers: HeadersProvider | undefined): 
   try {
     res = await fetch(route, { headers: authored });
   } catch (e) {
-    return { constraints: undefined, protocol: 1, error: new BlobError('request_failed', { message: 'could not reach the route', status: 503, cause: e }) };
+    return { constraints: undefined, protocol: 1, error: new BlobError('request_failed', { message: USER_MESSAGE.offline, hint: 'could not reach the route', status: 503, cause: e }) };
   }
   // Ordinary server-upload URLs commonly expose POST only. There are no route constraints to cache.
   if (res.status === 404 || res.status === 405) return remember(route, { constraints: undefined, protocol: 1 });
@@ -65,7 +65,7 @@ async function fetchFacts(route: string, headers: HeadersProvider | undefined): 
     } catch {
       body = undefined;
     }
-    return { constraints: undefined, protocol: 1, error: BlobError.fromJSON(body, res.status) ?? BlobError.fromStatus(res.status) };
+    return { constraints: undefined, protocol: 1, error: BlobError.fromJSON(body, res.status) ?? fromRouteStatus(body, res) };
   }
   let constraints: ServedConstraints | undefined;
   let protocol = 1;
@@ -91,7 +91,7 @@ export function acceptOf(constraints: ServedConstraints | undefined): string {
 /** Size only. The server remains authoritative for type validation. */
 export function deny(file: File, constraints: ServedConstraints | undefined): BlobError | undefined {
   if (constraints?.maxSize !== undefined && file.size > constraints.maxSize) {
-    return new BlobError('too_large', { message: `${file.name} is ${overLimit(file.size, constraints.maxSize)}` });
+    return new BlobError('too_large', { message: aboutFile(file.name, `is ${overLimit(file.size, constraints.maxSize)}`) });
   }
   return undefined;
 }

@@ -1,5 +1,5 @@
-import { describe, expect, test } from 'bun:test';
-import { BlobError, type BlobErrorCode } from '../../src/shared/errors.ts';
+import { describe, expect, spyOn, test } from 'bun:test';
+import { aboutFile, BlobError, type BlobErrorCode, warnDev } from '../../src/shared/errors.ts';
 
 // The table SPEC.tsx publishes. e.status is what a route answers with, so drift here is an API break.
 const TABLE: Record<BlobErrorCode, number> = {
@@ -45,21 +45,29 @@ describe('status', () => {
   });
 });
 
-describe('message folds the hint in', () => {
-  test('so e.message is the whole display text', () => {
+describe('aboutFile', () => {
+  test('opens with the name when sentence case leaves it alone', () => {
+    expect(aboutFile('cat.png', 'is empty')).toBe('cat.png is empty');
+    expect(aboutFile('README', 'is empty')).toBe('README is empty');
+  });
+
+  test("puts 'the file' first when sentence case would raise the name", () => {
+    expect(new BlobError('empty_body', aboutFile('notes', 'is empty')).message).toBe('The file notes is empty');
+  });
+});
+
+describe('the hint stays out of the message', () => {
+  test('e.message is what a page shows, e.hint is for the developer', () => {
     const e = new BlobError('length_required');
     expect(e.hint).toBe('pass { size } or { maxSize } so the length is known before the first byte');
-    expect(e.message).toBe(`Length required (${e.hint})`);
+    expect(e.message).toBe('Length required');
   });
 
-  test('a caller hint folds into a caller message', () => {
-    const e = new BlobError('content_type_not_allowed', { message: 'text/html is not allowed', hint: 'allowed: image/png' });
-    expect(e.message).toBe('text/html is not allowed (allowed: image/png)');
-  });
-
-  test('a message that already carries the hint is not doubled', () => {
-    const e = new BlobError('length_required', { message: 'pass { size } or { maxSize } so the length is known before the first byte' });
-    expect(e.message).toBe('Pass { size } or { maxSize } so the length is known before the first byte');
+  test('a caller hint stays on e.hint', () => {
+    const e = new BlobError('content_type_not_allowed', { message: 'cat.txt is not a supported file type', hint: 'text/plain is not in contentTypes: image/png' });
+    expect(e.message).toBe('cat.txt is not a supported file type');
+    expect(e.hint).toBe('text/plain is not in contentTypes: image/png');
+    expect(e.toJSON()).toMatchObject({ message: 'cat.txt is not a supported file type', hint: 'text/plain is not in contentTypes: image/png' });
   });
 
   test('a bare string is the message', () => {
@@ -82,9 +90,8 @@ describe('sentence case', () => {
     expect(new BlobError('conflict').message).toBe('The object changed since it was read');
   });
 
-  test('a caller message is raised too, and the hint it folds in is not', () => {
+  test('a caller message is raised too', () => {
     expect(new BlobError('forbidden', 'not your thread').message).toBe('Not your thread');
-    expect(new BlobError('length_required').message).toBe('Length required (pass { size } or { maxSize } so the length is known before the first byte)');
   });
 
   test('an identifier at the start keeps its case', () => {
@@ -181,4 +188,21 @@ test('a bare status gets the code that status means', () => {
   // Nothing sensible to say about a 500 or a 502 beyond that the request failed.
   expect(BlobError.fromStatus(500).code).toBe('request_failed');
   expect(BlobError.fromStatus(502).status).toBe(502);
+});
+
+test('warnDev logs the hint in development only', () => {
+  const warn = spyOn(console, 'warn').mockImplementation(() => {});
+  const was = process.env.NODE_ENV;
+  try {
+    const e = new BlobError('request_failed', { message: 'Upload failed. Try again', hint: 'storage responded 500' });
+    process.env.NODE_ENV = 'production';
+    warnDev(e);
+    expect(warn).not.toHaveBeenCalled();
+    process.env.NODE_ENV = 'development';
+    warnDev(e);
+    expect(warn).toHaveBeenCalledWith('[@upstash/blob] Upload failed. Try again: storage responded 500');
+  } finally {
+    process.env.NODE_ENV = was;
+    warn.mockRestore();
+  }
 });

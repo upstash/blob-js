@@ -125,7 +125,9 @@ describe('dispatch', () => {
     r2Handler = scriptedR2({ etag: '"e"', 'content-type': 'text/plain' });
     const response = await post(uploads, undefined, { phase: 'end', completionToken: begin.completionToken, parts: [{ n: 1, etag: '"e"' }] });
     expect(response.status).toBe(500);
-    expect((await response.json()).code).toBe('request_failed');
+    const body = await response.json();
+    expect(body).toMatchObject({ code: 'request_failed', message: 'Upload failed. Try again later' });
+    expect(body.hint).toContain('Content-Length');
     expect(r2Calls().some((call) => call.method === 'DELETE')).toBe(false);
   });
 
@@ -163,7 +165,8 @@ describe('dispatch', () => {
     const body = await res.json();
     expect(res.status).toBe(404);
     expect(body.code).toBe('not_found');
-    expect(body.message).toBe('Unknown upload route');
+    expect(body.message).toBe('Upload failed. Try again later');
+    expect(body.hint).toBe('unknown upload route');
     expect(JSON.stringify(body)).not.toContain('attachment');
   });
 
@@ -345,7 +348,7 @@ describe('defaults', () => {
     expect((await post(uploads, 'avatar', { phase: 'begin', file: { name: 'a.png', type: 'image/png', size: 4 } })).status).toBe(409);
     // And a route nobody mounted still reaches the handler's own onError.
     expect((await post(uploads, 'nope', { phase: 'begin' })).status).toBe(503);
-    expect(seen).toEqual(['default:attachment:db down', 'route:avatar', 'default:nope:Unknown upload route']);
+    expect(seen).toEqual(['default:attachment:db down', 'route:avatar', 'default:nope:Upload failed. Try again later']);
   });
 
   test('the key order of routes changes nothing', async () => {

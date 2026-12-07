@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { BlobError } from '../../src/shared/errors.ts';
 import { upload } from '../../src/browser/index.ts';
+import { routeMessage } from '../../src/browser/task.ts';
 import { clock } from '../../src/browser/clock.ts';
 import { poolState, GLOBAL_REQUEST_CAP } from '../../src/browser/pool.ts';
 import { backoffMs, classify } from '../../src/browser/retry.ts';
@@ -354,7 +355,9 @@ describe('a single PUT', () => {
     }
     const e = await task.done.catch((x) => x);
     expect(BlobError.is(e)).toBe(true);
-    expect(e.message).toContain('CORS');
+    // The person uploading cannot fix CORS: they read "try again later", the developer reads the hint.
+    expect(e.message).toBe('Upload failed. Try again later');
+    expect(e.hint).toContain('CORS');
     // Three attempts, not twenty: no amount of backoff fixes a preflight.
     expect(sleeps.length).toBe(2);
   });
@@ -372,9 +375,9 @@ describe('a single PUT', () => {
       }
       const e = await task.done.catch((x) => x);
       expect(e.code).toBe('request_failed');
-      expect(e.message).toContain("the bucket's CORS origins must include http://localhost:3001");
-      expect(e.message).toContain('Upstash Console');
-      expect(e.message).toContain("the bucket's CORS settings");
+      expect(e.hint).toContain("the bucket's CORS origins must include http://localhost:3001");
+      expect(e.hint).toContain('Upstash Console');
+      expect(e.hint).toContain("the bucket's CORS settings");
       expect(e.hint).toContain('http://localhost:3001');
     } finally {
       if (had) Object.defineProperty(globalThis, 'location', had);
@@ -508,7 +511,7 @@ describe('a single PUT', () => {
     expect(BlobError.is(thrown)).toBe(true);
     expect(thrown).toMatchObject({ code: 'invalid_input', status: 400 });
     expect((thrown as BlobError).message).toContain('XMLHttpRequest');
-    expect((thrown as BlobError).message).toContain('Bucket.fromEnv().put(path, body)');
+    expect((thrown as BlobError).hint).toContain('Bucket.fromEnv().put(path, body)');
     expect(calls).toEqual([]);
   });
 
@@ -538,7 +541,7 @@ describe('a single PUT', () => {
     await task.done;
 
     onPhase = (body) => (body.phase === 'begin' ? dropped() : base(body));
-    await expect(upload(png(), { route: '/api/upload' }).done).rejects.toMatchObject({ code: 'request_failed', status: 503, message: "The upload route's response was cut off" });
+    await expect(upload(png(), { route: '/api/upload' }).done).rejects.toMatchObject({ code: 'request_failed', status: 503, message: 'Upload failed. Try again', hint: "the upload route's response was cut off" });
   });
 
   test("a success for 'end' that drops mid-body is never sent again", async () => {
@@ -555,7 +558,7 @@ describe('a single PUT', () => {
     await settle();
     const failed = await task.done.catch((e) => e);
     expect(failed).toMatchObject({ code: 'request_failed', status: 502 });
-    expect(failed.message).toContain('The upload completed');
+    expect(failed.message).toBe("The upload may have finished, but it couldn't be confirmed. Check before uploading again");
     expect(task.retry()).toBe(false);
     expect(ends).toBe(1);
     expect(sleeps).toEqual([]);
@@ -1007,4 +1010,14 @@ describe('retry policy', () => {
     expect(backoffMs(0, '2')).toBe(2000);
     clock.random = () => 0.5;
   });
+});
+
+test("routeMessage shows an app's own words, not a framework's or a crash's", () => {
+  expect(routeMessage({ error: 'Pick a square image' }, 400)).toBe('Pick a square image');
+  expect(routeMessage({ error: 'Thread not found' }, 404)).toBe('Thread not found');
+  expect(routeMessage({ statusCode: 404, error: 'Not Found', message: 'Cannot POST /api/upload' }, 404)).toBeUndefined();
+  expect(routeMessage({ statusCode: 401, error: 'Unauthorized', message: 'Sign in first' }, 401)).toBe('Sign in first');
+  expect(routeMessage({ error: 'not_authenticated' }, 401)).toBeUndefined();
+  expect(routeMessage({ error: 'NOT_AUTHENTICATED' }, 401)).toBeUndefined();
+  expect(routeMessage({ error: 'connect ECONNREFUSED 10.0.0.5:5432' }, 500)).toBeUndefined();
 });

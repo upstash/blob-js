@@ -1,4 +1,4 @@
-import { BlobError } from '../shared/errors.ts';
+import { BlobError, aboutFile } from '../shared/errors.ts';
 
 /** Re-exported so the server half reads it from the module it sniffs with. @see units.ts */
 export { SNIFF_BYTES } from '../shared/units.ts';
@@ -169,14 +169,16 @@ export function expandContentTypes(allowed: readonly string[]): string[] {
  * can be contradicted, which is why that set is small. The cost is that this will not catch every
  * mislabelled file; the alternative was refusing real ones, which it used to do.
  */
-export function checkContentType(declared: string, bytes: Uint8Array | undefined, allowed: readonly string[]): void {
+export function checkContentType(declared: string, bytes: Uint8Array | undefined, allowed: readonly string[], name?: string): void {
   const declaredBare = declared.split(';', 1)[0]!.trim().toLowerCase();
   const want = ALIASES[declaredBare] ?? declaredBare;
 
+  // The refusal is for the person uploading the file, who knows file types, not MIME types; the
+  // types are on the hint for the developer.
   if (!allowed.map(canonical).includes(want)) {
     throw new BlobError('content_type_not_allowed', {
-      message: `${declaredBare} is not allowed`,
-      hint: `allowed: ${allowed.join(', ')}`,
+      message: name === undefined ? 'This file type is not supported' : aboutFile(name, 'is not a supported file type'),
+      hint: `${declaredBare} is not in contentTypes: ${allowed.join(', ')}`,
     });
   }
   if (bytes === undefined) return;
@@ -184,7 +186,7 @@ export function checkContentType(declared: string, bytes: Uint8Array | undefined
   const seen = sniff(bytes);
   if (seen === undefined || seen === want || !CLOSED.has(want)) return;
   throw new BlobError('content_type_not_allowed', {
-    message: `the bytes are ${seen}, which cannot be served as ${declaredBare}`,
-    hint: 'declare the type the bytes actually are, or add it to contentTypes',
+    message: name === undefined ? "The file's contents don't match its file type" : `the contents of ${name || 'the file'} don't match its file type`,
+    hint: `the bytes are ${seen}, which cannot be served as ${declaredBare}: declare the type the bytes actually are, or add it to contentTypes`,
   });
 }

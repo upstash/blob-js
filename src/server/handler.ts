@@ -1,4 +1,4 @@
-import { BlobError } from '../shared/errors.ts';
+import { BlobError, USER_MESSAGE } from '../shared/errors.ts';
 import type { CompletedBlob, UploadFile, UploadRouteTypes } from '../shared/types.ts';
 import type { CacheOption, Size } from '../shared/units.ts';
 import { Bucket, TOKEN_ENV, tokenFromEnv } from './bucket.ts';
@@ -473,7 +473,7 @@ export function uploadHandler<
 
   const notFound = async (name: string, request: Request): Promise<Response> => {
     // Never the names it does mount, and never a 500: an unknown route is a 404 like any other.
-    const error = new BlobError('not_found', { message: 'unknown upload route' });
+    const error = new BlobError('not_found', { message: USER_MESSAGE.later, hint: 'unknown upload route' });
     const mapper = options.onError ? (e: unknown, r: Request) => options.onError!({ ctx: undefined, route: name, request: r, error: e }) : undefined;
     return await answerError(error, request, mapper);
   };

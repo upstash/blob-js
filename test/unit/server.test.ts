@@ -1042,10 +1042,44 @@ describe('uploadHandler: the direct transport', () => {
     presignResponse = () => Response.json({ error: 'presign is not enabled for this bucket' }, { status: 403 });
     const route = uploadHandler({ bucket: bucket(), multipart: true, onBeforeUpload: () => ({ path: 'big.bin' }) });
     const res = await post(route, { phase: 'begin', file: { name: 'big.bin', type: '', size: 10 } });
+    // Storage's refusal keeps its status for the browser's retry policy, but reads as "try again later":
+    // the person uploading cannot fix a bucket setting.
     expect(res.status).toBe(403);
-    expect((await res.json()).code).toBe('forbidden');
+    const refused = await res.json();
+    expect(refused).toMatchObject({ code: 'request_failed', message: 'Upload failed. Try again later' });
+    expect(refused.hint).toContain('forbidden');
     const abort = r2Calls().find((c) => c.method === 'DELETE')!;
     expect(new URL(abort.url).searchParams.get('uploadId')).toBe('mp-1');
+  });
+
+  test("onError sees storage's own error, not the browser's rewrite of it", async () => {
+    resetCredentialCaches();
+    r2Handler = beginR2;
+    presignResponse = () => Response.json({ error: 'presign is not enabled for this bucket' }, { status: 403 });
+    const seen: string[] = [];
+    const route = uploadHandler({ bucket: bucket(), multipart: true, onBeforeUpload: () => ({ path: 'big.bin' }), onError: ({ error }) => void seen.push((error as BlobError).code) });
+    const res = await post(route, { phase: 'begin', file: { name: 'big.bin', type: '', size: 10 } });
+    expect(seen).toEqual(['forbidden']);
+    expect(await res.json()).toMatchObject({ code: 'request_failed', message: 'Upload failed. Try again later' });
+  });
+
+  test("metadata the app can't store reads as try again later, with the rule on the hint", async () => {
+    resetCredentialCaches();
+    r2Handler = beginR2;
+    const route = uploadHandler({ bucket: bucket(), onBeforeUpload: ({ file }) => ({ path: 'a.pdf', metadata: { originalname: file.name } }) });
+    const body = await (await post(route, { phase: 'begin', file: { name: 'résumé.pdf', type: 'application/pdf', size: 10 } })).json();
+    expect(body).toMatchObject({ code: 'invalid_input', message: 'Upload failed. Try again later' });
+    expect(body.hint).toContain('metadata.originalname');
+  });
+
+  test('a path the app built badly is not blamed on the file name', async () => {
+    const route = uploadHandler({ bucket: bucket(), onBeforeUpload: () => ({ path: './avatars/x' }) });
+    const app = await (await post(route, { phase: 'begin', file: { name: 'cat.png', type: 'image/png', size: 10 } })).json();
+    expect(app).toMatchObject({ code: 'invalid_input', message: 'Upload failed. Try again later' });
+    expect(app.hint).toContain('./avatars/x');
+    const named = uploadHandler({ bucket: bucket(), onBeforeUpload: ({ file }) => ({ path: `avatars/${file.name}` }) });
+    const client = await (await post(named, { phase: 'begin', file: { name: '..', type: 'image/png', size: 10 } })).json();
+    expect(client.message).toBe("The name .. can't be used. Rename the file and try again");
   });
 
   test('a path no url can be signed for is refused before a multipart exists', async () => {
@@ -1063,9 +1097,9 @@ describe('uploadHandler: the direct transport', () => {
     resetCredentialCaches();
     r2Handler = beginR2;
     const route = uploadHandler({ bucket: bucket(), onBeforeUpload: () => ({ path: 'zero.bin' }) });
-    const res = await post(route, { phase: 'begin', file: { name: 'a', type: '', size: 0 } });
+    const res = await post(route, { phase: 'begin', file: { name: 'a.bin', type: '', size: 0 } });
     expect(res.status).toBe(400);
-    expect((await res.json()).code).toBe('empty_body');
+    expect(await res.json()).toMatchObject({ code: 'empty_body', message: 'a.bin is empty' });
     expect(r2Calls()).toEqual([]);
   });
 
@@ -1149,6 +1183,17 @@ describe('uploadHandler: the direct transport', () => {
     const res = await post(statusy, { phase: 'begin', file: { name: 'a', type: '', size: 1 } });
     expect(res.status).toBe(402);
     expect(await res.json()).toMatchObject({ code: 'request_failed', message: 'No seats left', status: 402 });
+
+    // A 5xx's words are a crash's, so they stay on the hint.
+    const crashy = uploadHandler({
+      bucket: b,
+      onBeforeUpload: () => {
+        throw Object.assign(new Error('[POST] "http://10.0.0.5:8080/quota": 500'), { status: 500 });
+      },
+    });
+    const crashed = await post(crashy, { phase: 'begin', file: { name: 'a', type: '', size: 1 } });
+    expect(crashed.status).toBe(500);
+    expect(await crashed.json()).toMatchObject({ message: 'Upload failed. Try again', hint: '[POST] "http://10.0.0.5:8080/quota": 500' });
 
     const mapped = uploadHandler({
       bucket: b,
@@ -1291,7 +1336,9 @@ describe('uploadHandler: the direct transport', () => {
       head: btoa('PK\u0003\u0004\u0014\u0000'),
     });
     expect(res.status).toBe(400);
-    expect((await res.json()).message).toContain('application/zip');
+    const refused = await res.json();
+    expect(refused.message).toBe("The contents of a.png don't match its file type");
+    expect(refused.hint).toContain('application/zip');
     // Nothing was created: no CreateMultipartUpload reached R2.
     expect(r2Calls().some((c) => c.method === 'POST')).toBe(false);
   });
@@ -1579,7 +1626,7 @@ describe('uploadHandler: the direct transport', () => {
     const route = uploadHandler({ bucket: bucket(), onBeforeUpload: () => ({ path: 'a.png', metadata: { 'upstash-upload': 'mine' } }) });
     const res = await post(route, { phase: 'begin', file: { name: 'a.png', type: 'image/png', size: 10 } });
     expect(res.status).toBe(400);
-    expect((await res.json()).message).toContain('reserved');
+    expect((await res.json()).hint).toContain('reserved');
   });
 
   test('an unparseable multipart is a build error, not a 500 after onBeforeUpload has run', async () => {
