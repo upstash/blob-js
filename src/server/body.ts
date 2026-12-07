@@ -105,6 +105,64 @@ export async function readAll(stream: ReadableStream<Uint8Array>, maxSize: numbe
   return concat(chunks);
 }
 
+type FixedLengthStreamCtor = new (length: number) => TransformStream<Uint8Array, Uint8Array>;
+
+export interface SizedBody {
+  stream: ReadableStream<Uint8Array>;
+  /** What failed the body while it was being sent, if anything did. */
+  failure(): unknown;
+}
+
+/**
+ * A single PUT's body, held to the length it is signed with.
+ *
+ * Every runtime fails a body that runs short or long its own way (a signature mismatch, "fetch
+ * failed", a lost connection) and drops the error the stream failed with, so the bytes are counted
+ * here and the first failure kept for put() to throw in place of whatever the fetch reports.
+ *
+ * Cloudflare Workers sends a streamed fetch body chunked, without the signed Content-Length, unless
+ * the stream itself tells the runtime its length, and storage then refuses the PUT. Its
+ * FixedLengthStream is how a stream says so. Other runtimes have no such global and send the
+ * Content-Length header as given.
+ */
+export function sizedBody(source: ReadableStream<Uint8Array>, size: number): SizedBody {
+  const reader = source.getReader();
+  let seen = 0;
+  let failed: { error: unknown } | undefined;
+  const fail = (error: unknown): never => {
+    failed ??= { error };
+    throw failed.error;
+  };
+  let stream = new ReadableStream<Uint8Array>({
+    async pull(c) {
+      let chunk: Awaited<ReturnType<typeof reader.read>>;
+      try {
+        chunk = await reader.read();
+      } catch (e) {
+        return fail(e);
+      }
+      if (chunk.done) {
+        if (seen !== size) fail(new BlobError('invalid_input', { message: `body was ${seen} bytes, ${size} were declared` }));
+        c.close();
+        return;
+      }
+      seen += chunk.value.byteLength;
+      if (seen > size) {
+        const error = new BlobError('invalid_input', { message: `body is longer than the declared ${size} bytes` });
+        await reader.cancel(error).catch(() => {});
+        fail(error);
+      }
+      c.enqueue(chunk.value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+  const FixedLengthStream = (globalThis as { FixedLengthStream?: FixedLengthStreamCtor }).FixedLengthStream;
+  if (typeof FixedLengthStream === 'function') stream = stream.pipeThrough(new FixedLengthStream(size));
+  return { stream, failure: () => failed?.error };
+}
+
 /** Counts bytes through; over maxSize the stream errors so the PUT never completes. */
 export function limit(stream: ReadableStream<Uint8Array>, maxSize: number, onCount?: (n: number) => void): ReadableStream<Uint8Array> {
   let seen = 0;

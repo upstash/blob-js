@@ -8,6 +8,7 @@ export type BlobErrorCode =
   | 'too_large'
   | 'empty_body'
   | 'length_required'
+  | 'checksum_mismatch'
   | 'signature_mismatch'
   | 'unauthorized'
   | 'forbidden'
@@ -28,6 +29,7 @@ export const STATUS: Record<BlobErrorCode, number> = {
   too_large: 413,
   empty_body: 400,
   length_required: 411,
+  checksum_mismatch: 400,
   signature_mismatch: 403,
   unauthorized: 401,
   forbidden: 403,
@@ -49,6 +51,7 @@ const DEFAULT_MESSAGE: Record<BlobErrorCode, string> = {
   too_large: 'too large',
   empty_body: 'empty body',
   length_required: 'length required',
+  checksum_mismatch: 'the body did not match its sha256',
   signature_mismatch: 'signature mismatch',
   unauthorized: 'unauthorized',
   forbidden: 'forbidden',

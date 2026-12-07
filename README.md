@@ -30,7 +30,9 @@ await bucket.updateJson<Settings>('u/7.json', (prev) => ({ ...(prev ?? {}), them
 - `get` and `info` throw `not_found` rather than returning `undefined`; `list` returns keys, sizes,
   etags and urls, without metadata. `cursor` is set only while more remains.
 - A body over 16 MB goes up as multipart; `{ multipart: '100mb' | true | false }` moves the line.
-  `allowOverwrite: false` and `ifUnchanged` are single-PUT only.
+  `allowOverwrite: false`, `ifUnchanged` and `sha256` are single-PUT only.
+- `{ sha256 }` (hex or the 32 bytes) has storage check the body: a mismatch throws
+  `checksum_mismatch` and nothing is stored. The SDK does not hash the body itself.
 - `updateJson` is a compare-and-set loop (`If-Match`, or `If-None-Match: *` when nothing is there),
   retried on conflict with a short jittered pause, up to `maxAttempts` times (default 6).
 - `copy` and `move` take `{ contentType, cache, metadata }`; whatever is not given is carried over

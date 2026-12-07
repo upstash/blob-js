@@ -875,8 +875,167 @@ describe('multipart put', () => {
   });
 });
 
+describe('put sha256', () => {
+  // sha256('hello'), and the same 32 bytes as storage wants them in the header.
+  const HEX = '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824';
+  const B64 = 'LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=';
+  const BYTES = Uint8Array.from(HEX.match(/../g)!, (h) => parseInt(h, 16));
+  const puts = () => r2Calls().filter((c) => c.method === 'PUT');
+
+  test('hex in either case, an ArrayBuffer or a Uint8Array all go out as the base64 checksum header', async () => {
+    for (const sha256 of [HEX, HEX.toUpperCase(), BYTES, BYTES.buffer.slice(0)]) {
+      resetCredentialCaches();
+      calls = [];
+      await bucket().put('a.txt', 'hello', { sha256 });
+      expect(puts().map((c) => c.headers.get('x-amz-checksum-sha256'))).toEqual([B64]);
+    }
+  });
+
+  test('without it no checksum header is sent', async () => {
+    resetCredentialCaches();
+    await bucket().put('a.txt', 'hello');
+    expect(puts()[0]!.headers.has('x-amz-checksum-sha256')).toBe(false);
+  });
+
+  test('anything but 64 hex characters or 32 bytes is invalid_input before any request', async () => {
+    resetCredentialCaches();
+    for (const sha256 of ['', HEX.slice(1), `${HEX}0`, `${HEX.slice(2)}zz`, B64, new Uint8Array(31), new ArrayBuffer(33), new Uint16Array(16), 42]) {
+      await expect(bucket().put('a.txt', 'hello', { sha256: sha256 as never })).rejects.toMatchObject({ code: 'invalid_input' });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test('a mismatch storage refuses is checksum_mismatch, on a streamed body too', async () => {
+    resetCredentialCaches();
+    r2Handler = () => new Response('<Error><Code>BadDigest</Code><Message>The SHA-256 checksum you specified did not match what we received.</Message></Error>', { status: 400 });
+    await expect(bucket().put('a.txt', 'hello', { sha256: HEX })).rejects.toMatchObject({ code: 'checksum_mismatch', status: 400 });
+    const stream = new Blob(['hello']).stream();
+    await expect(bucket().put('a.txt', stream, { sha256: HEX, size: 5, contentTypes: ['text/plain'], contentType: 'text/plain' })).rejects.toMatchObject({ code: 'checksum_mismatch' });
+  });
+
+  test('a body over the multipart threshold stays one PUT, and multipart: true is refused', async () => {
+    resetCredentialCaches();
+    await bucket().put('big.bin', new Uint8Array(17_000_000), { sha256: HEX });
+    expect(r2Calls().map((c) => c.method)).toEqual(['PUT']);
+    expect(puts()[0]!.headers.get('content-length')).toBe('17000000');
+    calls = [];
+    await expect(bucket().put('big.bin', 'x', { sha256: HEX, multipart: true })).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(calls).toEqual([]);
+  });
+
+  test('a body over the single-PUT cap is too_large before any request', async () => {
+    resetCredentialCaches();
+    const stream = new ReadableStream<Uint8Array>();
+    await expect(bucket().put('huge.bin', stream, { sha256: HEX, size: 6 * 1024 ** 3 })).rejects.toMatchObject({ code: 'too_large' });
+    await expect(bucket().put('huge.bin', stream, { ifUnchanged: '"e"', size: 6 * 1024 ** 3 })).rejects.toMatchObject({ code: 'too_large' });
+    expect(calls).toEqual([]);
+  });
+
+  test('it rides along with allowOverwrite: false, ifUnchanged and a zero-byte body', async () => {
+    resetCredentialCaches();
+    await bucket().put('a.txt', 'hello', { sha256: HEX, allowOverwrite: false });
+    await bucket().put('a.txt', 'hello', { sha256: HEX, ifUnchanged: '"e"' });
+    await bucket().put('empty', '', { sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' });
+    const [a, b, c] = puts();
+    expect([a!.headers.get('if-none-match'), a!.headers.get('x-amz-checksum-sha256')]).toEqual(['*', B64]);
+    expect([b!.headers.get('if-match'), b!.headers.get('x-amz-checksum-sha256')]).toEqual(['"e"', B64]);
+    expect([c!.headers.get('content-length'), c!.headers.get('x-amz-checksum-sha256')]).toEqual(['0', '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=']);
+  });
+});
+
+describe('put on a runtime with FixedLengthStream', () => {
+  // A stand-in for the Workers global: an identity stream that errors when the byte count is off, and
+  // remembers the length it was built with so the test can see that put() reached for it.
+  const built: number[] = [];
+  class FakeFixedLengthStream extends TransformStream<Uint8Array, Uint8Array> {
+    constructor(length: number) {
+      built.push(length);
+      let seen = 0;
+      super({
+        transform(chunk, c) {
+          seen += chunk.byteLength;
+          if (seen > length) throw new TypeError('body is longer than the declared length');
+          c.enqueue(chunk);
+        },
+        flush() {
+          if (seen !== length) throw new TypeError('body is shorter than the declared length');
+        },
+      });
+    }
+  }
+  const g = globalThis as { FixedLengthStream?: unknown };
+  beforeEach(() => {
+    built.length = 0;
+    g.FixedLengthStream = FakeFixedLengthStream;
+  });
+  afterAll(() => {
+    delete g.FixedLengthStream;
+  });
+  const sent = async (call: Call) => new Uint8Array(await new Response(call.init.body as BodyInit).arrayBuffer());
+
+  test('a single PUT body is piped through it with the declared length, whatever the body was', async () => {
+    resetCredentialCaches();
+    const bodies: [unknown, Record<string, unknown>][] = [
+      ['hello', {}],
+      [new Uint8Array(70_000), {}],
+      [new Blob(['hello']).stream(), { size: 5 }],
+      [new Blob(['hello']).stream(), { size: 5, contentTypes: ['text/plain'], contentType: 'text/plain', maxSize: 10 }],
+    ];
+    const bytes: Uint8Array[] = [];
+    r2Handler = async (call) => {
+      bytes.push(await sent(call));
+      return new Response('', { status: 200, headers: { etag: '"e"' } });
+    };
+    for (const [body, options] of bodies) await bucket().put('a.bin', body as never, options);
+    expect(built).toEqual([5, 70_000, 5, 5]);
+    expect(bytes.map((b) => b.byteLength)).toEqual([5, 70_000, 5, 5]);
+  });
+
+  test('a body shorter or longer than the declared size is invalid_input', async () => {
+    resetCredentialCaches();
+    r2Handler = async (call) => {
+      await sent(call);
+      return new Response('', { status: 200 });
+    };
+    await expect(bucket().put('a.bin', new Blob(['hell']).stream(), { size: 5 })).rejects.toMatchObject({ code: 'invalid_input', message: 'Body was 4 bytes, 5 were declared' });
+    await expect(bucket().put('a.bin', new Blob(['hello!']).stream(), { size: 5 })).rejects.toMatchObject({ code: 'invalid_input', message: 'Body is longer than the declared 5 bytes' });
+  });
+
+  test('so is one on a runtime without it, whatever the fetch reports instead', async () => {
+    delete g.FixedLengthStream;
+    resetCredentialCaches();
+    // Bun answers a short body with the refusal storage sends back; Node rejects the fetch.
+    r2Handler = async (call) => {
+      await sent(call).catch(() => {});
+      return new Response('<Error><Code>SignatureDoesNotMatch</Code></Error>', { status: 403 });
+    };
+    await expect(bucket().put('a.bin', new Blob(['hell']).stream(), { size: 5 })).rejects.toMatchObject({ code: 'invalid_input' });
+    r2Handler = async (call) => {
+      await sent(call);
+      return new Response('', { status: 200 });
+    };
+    await expect(bucket().put('a.bin', new Blob(['hello!']).stream(), { size: 5 })).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(built).toEqual([]);
+  });
+
+  test('a maxSize overrun mid-stream is too_large rather than the fetch error', async () => {
+    resetCredentialCaches();
+    r2Handler = async (call) => {
+      await sent(call);
+      return new Response('', { status: 200 });
+    };
+    await expect(bucket().put('a.bin', new Blob(['hello!']).stream(), { size: 5, maxSize: 5 })).rejects.toMatchObject({ code: 'too_large' });
+  });
+
+  test('a zero-byte body goes out as bytes, not through it', async () => {
+    resetCredentialCaches();
+    await bucket().put('empty', '');
+    expect(built).toEqual([]);
+  });
+});
+
 describe('uploadHandler: the direct transport', () => {
-  const post = (route: { POST: (r: Request) => Promise<Response> }, body: unknown) =>
+  const post =(route: { POST: (r: Request) => Promise<Response> }, body: unknown) =>
     route.POST(new Request('https://app.test/api/upload', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json' } }));
 
   // Answers CreateMultipartUpload, for the routes that are over the threshold or pin multipart.
