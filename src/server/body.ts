@@ -133,26 +133,38 @@ export function sizedBody(source: ReadableStream<Uint8Array>, size: number): Siz
     failed ??= { error };
     throw failed.error;
   };
+  const read = async (): Promise<Uint8Array | undefined> => {
+    try {
+      const { done, value } = await reader.read();
+      return done ? undefined : value;
+    } catch (e) {
+      return fail(e);
+    }
+  };
+  const tooLong = async (): Promise<never> => {
+    const error = new BlobError('invalid_input', { message: `body is longer than the declared ${size} bytes` });
+    await reader.cancel(error).catch(() => {});
+    return fail(error);
+  };
   let stream = new ReadableStream<Uint8Array>({
     async pull(c) {
-      let chunk: Awaited<ReturnType<typeof reader.read>>;
-      try {
-        chunk = await reader.read();
-      } catch (e) {
-        return fail(e);
-      }
-      if (chunk.done) {
+      const chunk = await read();
+      if (chunk === undefined) {
         if (seen !== size) fail(new BlobError('invalid_input', { message: `body was ${seen} bytes, ${size} were declared` }));
         c.close();
         return;
       }
-      seen += chunk.value.byteLength;
-      if (seen > size) {
-        const error = new BlobError('invalid_input', { message: `body is longer than the declared ${size} bytes` });
-        await reader.cancel(error).catch(() => {});
-        fail(error);
+      seen += chunk.byteLength;
+      if (seen > size) await tooLong();
+      if (seen === size) {
+        // The last declared byte is held back until the source has ended: once the runtime has sent
+        // it, storage answers and nothing would read whatever came after, storing a truncated body.
+        for (let next = await read(); next !== undefined; next = await read()) if (next.byteLength) await tooLong();
+        c.enqueue(chunk);
+        c.close();
+        return;
       }
-      c.enqueue(chunk.value);
+      c.enqueue(chunk);
     },
     cancel(reason) {
       return reader.cancel(reason);
@@ -161,6 +173,19 @@ export function sizedBody(source: ReadableStream<Uint8Array>, size: number): Siz
   const FixedLengthStream = (globalThis as { FixedLengthStream?: FixedLengthStreamCtor }).FixedLengthStream;
   if (typeof FixedLengthStream === 'function') stream = stream.pipeThrough(new FixedLengthStream(size));
   return { stream, failure: () => failed?.error };
+}
+
+/** For a body declared empty: read to its end, so one that is not fails rather than being stored as nothing. */
+export async function expectEmpty(stream: ReadableStream<Uint8Array>): Promise<void> {
+  const reader = stream.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    if (value.byteLength) {
+      await reader.cancel().catch(() => {});
+      throw new BlobError('invalid_input', { message: 'body is longer than the declared 0 bytes' });
+    }
+  }
 }
 
 /** Counts bytes through; over maxSize the stream errors so the PUT never completes. */

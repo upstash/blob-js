@@ -1,7 +1,7 @@
 import { BlobError } from '../shared/errors.ts';
 import type { BlobObject, CompletedBlob } from '../shared/types.ts';
 import { cacheControl, formatBytes, overLimit, parseDuration, parseSize, type CacheOption, type Duration, type Size } from '../shared/units.ts';
-import { limit, peek, readAll, resolveBody, sizedBody, type PutBody } from './body.ts';
+import { expectEmpty, limit, peek, readAll, resolveBody, sizedBody, type PutBody } from './body.ts';
 import { blocks, decodeEntities, encodeKey, escapeXml, metaHeaders, presignableKey, tag } from './keys.ts';
 import { partConcurrencyFor, partCount, partSizeFor, SINGLE_PUT_MAX, wantsMultipart, type MultipartOption } from './multipart.ts';
 import { backoff, errorFromBody, errorFromResponse, headFromHeaders, MAX_PRESIGN_SECONDS, R2, retryPolicy, sleep, type MultipartUpload, type RetryConfig } from './r2.ts';
@@ -205,8 +205,13 @@ function checksumHeader(sha256: unknown): string {
   let bytes: Uint8Array | undefined;
   if (typeof sha256 === 'string') {
     if (/^[0-9a-f]{64}$/i.test(sha256)) bytes = Uint8Array.from(sha256.match(/../g)!, (h) => parseInt(h, 16));
-  } else if (sha256 instanceof ArrayBuffer) bytes = new Uint8Array(sha256);
-  else if (sha256 instanceof Uint8Array) bytes = sha256;
+  } else {
+    // By tag rather than instanceof, so a digest made in another realm (a vm sandbox, a test
+    // environment) is still recognised.
+    const kind = Object.prototype.toString.call(sha256);
+    if (kind === '[object ArrayBuffer]') bytes = new Uint8Array(sha256 as ArrayBuffer);
+    else if (kind === '[object Uint8Array]') bytes = sha256 as Uint8Array;
+  }
   if (bytes?.byteLength !== 32) throw new BlobError('invalid_input', { message: 'sha256: expected 64 hex characters or 32 bytes' });
   let binary = '';
   for (const b of bytes) binary += String.fromCharCode(b);
@@ -324,8 +329,8 @@ export class Bucket {
     }
 
     if (maxSize !== undefined) stream = limit(stream, maxSize);
-    // A zero-length body goes out as bytes, so the peeked stream has to be released rather than left open.
-    if (size === 0) await stream.cancel();
+    // A zero-length body goes out as bytes, so the stream is read to its end here rather than left open.
+    if (size === 0) await expectEmpty(stream);
 
     // Resolved before the header is written: visibility decides public vs private on it, and the
     // credentials that carry it are not peekable until they have been fetched once.
@@ -336,9 +341,7 @@ export class Bucket {
       ...metaHeaders(options.metadata),
     };
 
-    // Asked before the single-PUT check, not after: `multipart: false` on a body over the single-PUT
-    // cap is a refusal worth naming whatever else is set.
-    // A zero-byte multipart upload is not a thing, and its stream has already been released.
+    // A zero-byte multipart upload is not a thing, and its stream has already been read.
     if (size > 0 && wantsMultipart(options.multipart, size) && !singlePutOnly) {
       return this.putMultipart(path, stream, size, objectHeaders, contentType);
     }

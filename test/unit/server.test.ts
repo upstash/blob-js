@@ -883,7 +883,10 @@ describe('put sha256', () => {
   const puts = () => r2Calls().filter((c) => c.method === 'PUT');
 
   test('hex in either case, an ArrayBuffer or a Uint8Array all go out as the base64 checksum header', async () => {
-    for (const sha256 of [HEX, HEX.toUpperCase(), BYTES, BYTES.buffer.slice(0)]) {
+    const { runInNewContext } = await import('node:vm');
+    const foreign = runInNewContext('(hex) => Uint8Array.from(hex.match(/../g), (h) => parseInt(h, 16))')(HEX) as Uint8Array;
+    expect(foreign instanceof Uint8Array).toBe(false);
+    for (const sha256 of [HEX, HEX.toUpperCase(), BYTES, BYTES.buffer.slice(0), Buffer.from(BYTES), foreign, foreign.buffer as ArrayBuffer]) {
       resetCredentialCaches();
       calls = [];
       await bucket().put('a.txt', 'hello', { sha256 });
@@ -1018,6 +1021,54 @@ describe('put on a runtime with FixedLengthStream', () => {
     expect(built).toEqual([]);
   });
 
+  test('an overrun that starts after the last declared byte is refused, not stored truncated', async () => {
+    // Storage answers as soon as it has content-length bytes and reads nothing after them.
+    const stored: number[] = [];
+    r2Handler = async (call) => {
+      const want = Number(call.headers.get('content-length'));
+      const reader = (call.init.body as ReadableStream<Uint8Array>).getReader();
+      let got = 0;
+      while (got < want) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        got += value.byteLength;
+      }
+      reader.releaseLock();
+      stored.push(got);
+      return new Response('', { status: 200, headers: { etag: '"e"' } });
+    };
+    const late = () =>
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new Uint8Array(5));
+          setTimeout(() => {
+            c.enqueue(new Uint8Array(1));
+            c.close();
+          }, 20);
+        },
+      });
+    for (const withFixedLength of [true, false]) {
+      if (!withFixedLength) delete g.FixedLengthStream;
+      resetCredentialCaches();
+      await expect(bucket().put('a.bin', late(), { size: 5 })).rejects.toMatchObject({ code: 'invalid_input', message: 'Body is longer than the declared 5 bytes' });
+    }
+    expect(stored).toEqual([]);
+    // An exact body still goes through with the source's end read before the last byte is sent.
+    resetCredentialCaches();
+    await bucket().put('a.bin', new Blob(['hello']).stream(), { size: 5 });
+    expect(stored).toEqual([5]);
+  });
+
+  test('a body declared empty that is not is refused before any request', async () => {
+    resetCredentialCaches();
+    await expect(bucket().put('a.bin', new Blob(['x']).stream(), { size: 0 })).rejects.toMatchObject({ code: 'invalid_input' });
+    const lying = new Request('https://x/', { method: 'POST', body: new Blob(['x']).stream(), headers: { 'content-length': '0' }, duplex: 'half' } as RequestInit);
+    await expect(bucket().put('a.bin', lying)).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(r2Calls()).toEqual([]);
+    await bucket().put('a.bin', new Blob([]).stream(), { size: 0 });
+    expect(r2Calls().map((c) => c.method)).toEqual(['PUT']);
+  });
+
   test('a maxSize overrun mid-stream is too_large rather than the fetch error', async () => {
     resetCredentialCaches();
     r2Handler = async (call) => {
@@ -1035,7 +1086,7 @@ describe('put on a runtime with FixedLengthStream', () => {
 });
 
 describe('uploadHandler: the direct transport', () => {
-  const post =(route: { POST: (r: Request) => Promise<Response> }, body: unknown) =>
+  const post = (route: { POST: (r: Request) => Promise<Response> }, body: unknown) =>
     route.POST(new Request('https://app.test/api/upload', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json' } }));
 
   // Answers CreateMultipartUpload, for the routes that are over the threshold or pin multipart.
