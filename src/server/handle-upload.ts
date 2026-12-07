@@ -513,12 +513,12 @@ function readFile(raw: unknown): UploadFile {
   return { name: f.name, type, size: f.size as number };
 }
 
-/** An app error that named an HTTP status meant it; anything else is a bug and stays a throw. */
 /** A refusal is a 4xx or 5xx: a not_modified (304) that escaped a hook cannot carry a JSON body. */
 function errorStatus(status: number): number {
-  return status >= 400 && status < 600 ? status : 500;
+  return statusOf({ status }) ?? 500;
 }
 
+/** An app error that named an HTTP status meant it; anything else is a bug and stays a throw. */
 function statusOf(e: unknown): number | undefined {
   const s = (e as { status?: unknown } | null | undefined)?.status;
   return typeof s === 'number' && Number.isInteger(s) && s >= 400 && s < 600 ? s : undefined;
