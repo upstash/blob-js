@@ -423,9 +423,9 @@ export async function answerError(e: unknown, request: Request, onError: ErrorMa
   if (onError) {
     const mapped = await onError(e, request, details);
     if (mapped instanceof Response) return mapped;
-    if (BlobError.is(mapped)) return Response.json(mapped.toJSON(), { status: mapped.status });
+    if (BlobError.is(mapped)) return Response.json(mapped.toJSON(), { status: errorStatus(mapped.status) });
   }
-  if (BlobError.is(e)) return Response.json(e.toJSON(), { status: e.status });
+  if (BlobError.is(e)) return Response.json(e.toJSON(), { status: errorStatus(e.status) });
   const status = statusOf(e);
   if (status !== undefined) {
     // An auth check that threw its own 401 reaches the browser as code 'unauthorized', so a caller
@@ -514,6 +514,11 @@ function readFile(raw: unknown): UploadFile {
 }
 
 /** An app error that named an HTTP status meant it; anything else is a bug and stays a throw. */
+/** A refusal is a 4xx or 5xx: a not_modified (304) that escaped a hook cannot carry a JSON body. */
+function errorStatus(status: number): number {
+  return status >= 400 && status < 600 ? status : 500;
+}
+
 function statusOf(e: unknown): number | undefined {
   const s = (e as { status?: unknown } | null | undefined)?.status;
   return typeof s === 'number' && Number.isInteger(s) && s >= 400 && s < 600 ? s : undefined;

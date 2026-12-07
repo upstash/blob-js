@@ -228,6 +228,21 @@ describe('get: range and conditions', () => {
     }
   });
 
+  test('bytes past ASCII a client can send are not an error: the range is ignored, the etag matches nothing', async () => {
+    r2Handler = storage;
+    const d = await bucket().get('a.txt', { range: 'bytes=0-1\u00e9', ifNoneMatch: 'W/"\u00e9", "e1"' });
+    expect(sent('range')).toEqual([null]);
+    expect(sent('if-none-match')).toEqual([null]);
+    expect(await new Response(d.body).text()).toBe(TEN);
+  });
+
+  test('an option spread in as undefined is not set', async () => {
+    r2Handler = storage;
+    const d = await bucket().get('a.txt', { range: { suffix: 2, offset: undefined, length: undefined } as never });
+    expect(sent('range')).toEqual(['bytes=-2']);
+    expect(await new Response(d.body).text()).toBe('89');
+  });
+
   test('a length past the largest exact number reads to the end', async () => {
     r2Handler = storage;
     await bucket().get('a.txt', { range: { offset: 2, length: Number.MAX_SAFE_INTEGER } });
@@ -250,6 +265,8 @@ describe('get: range and conditions', () => {
       { range: { offset: 0, suffix: 3 } as never },
       { range: {} as never },
       { range: 5 as never },
+      { range: 'bytes=0-3\u0100' },
+      { ifNoneMatch: 5 as never },
       { range: 'bytes=0-3\r\nx-amz-meta-a: b' },
       { ifNoneMatch: '"e1"\r\nx: y' },
       { ifMatch: '"e1"\n' },
