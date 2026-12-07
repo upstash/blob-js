@@ -305,7 +305,7 @@ See [installation instructions](https://upstash.com/docs/agent-resources/skills#
 
 ### Development
 
-Use pnpm 10.33.0 for dependency management and Bun for the test runner, matching the
+Use pnpm 10.34.9 for dependency management and Bun for the test runner, matching the
 other SDKs. Dependencies have a seven-day minimum release age.
 
 ```bash
