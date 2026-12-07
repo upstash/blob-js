@@ -21,7 +21,7 @@ const route = (fn: (req: Request) => Promise<Response>) => async (req: Request) 
     return await fn(req);
   } catch (e) {
     if (!BlobError.is(e)) throw e;
-    return Response.json({ error: e.message }, { status: e.status });
+    return Response.json({ error: e.message, hint: e.hint }, { status: e.status });
   }
 };
 const db = { avatars: new Map<string, { path: string; size: number; etag: string }>() };
@@ -77,7 +77,9 @@ describe('1. avatar', () => {
     lying.set('file', new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00])], 'x.png', { type: 'image/png' }));
     const rejected = await POST_avatar(new Request('https://app/api/avatar', { method: 'POST', body: lying, headers: { authorization: 'Bearer 42' } }));
     expect(rejected.status).toBe(400);
-    expect((await rejected.json()).error).toContain('zip');
+    const lie = await rejected.json();
+    expect(lie.error).toBe("The file's contents don't match its file type");
+    expect(lie.hint).toContain('zip');
     const empty = await POST_avatarStreaming(new Request('https://app/api/avatar/streaming', { method: 'POST', headers: { authorization: 'Bearer 42' } }));
     expect(empty.status).toBe(400);
     expect((await empty.json()).error).toContain('body');
