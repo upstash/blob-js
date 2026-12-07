@@ -42,6 +42,8 @@ export interface PutOptions {
   /**
    * Declared length for a stream whose size is not otherwise known. Without it, `put()` buffers the
    * stream (up to `maxSize`) before uploading so it can determine the required content length.
+   * It must be exact: a stream that ends short of it or runs past it is 'invalid_input' and nothing
+   * is stored. The stream has to end, since `put()` reads to its end to know nothing follows.
    */
   size?: number;
   /** false: If-None-Match: * server-side, so a real 412 rather than a client-side race. */
