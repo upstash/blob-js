@@ -5,6 +5,7 @@ import { limit, peek, readAll, resolveBody, type PutBody } from './body.ts';
 import { blocks, decodeEntities, encodeKey, escapeXml, metaHeaders, presignableKey, tag } from './keys.ts';
 import { partConcurrencyFor, partCount, partSizeFor, wantsMultipart, type MultipartOption } from './multipart.ts';
 import { backoff, errorFromBody, errorFromResponse, headFromHeaders, MAX_PRESIGN_SECONDS, R2, retryPolicy, sleep, type MultipartUpload, type RetryConfig } from './r2.ts';
+import { conditionHeaders, contentRange, rangeHeader, unsatisfiedSize } from './range.ts';
 import { checkContentType, expandContentTypes } from './sniff.ts';
 import { decodeToken } from './token.ts';
 
@@ -75,7 +76,36 @@ export interface BlobInfo extends BlobObject {
 
 /** What get() answers: the blob's facts and its bytes. */
 export interface BlobDownload extends BlobInfo {
+  /** The bytes read: the whole object, or only `range` when a range was asked for. */
   body: ReadableStream<Uint8Array>;
+  /**
+   * Present only when storage answered with part of the object: where `body` starts and how many
+   * bytes it holds. `size` stays the size of the whole object.
+   */
+  range?: { offset: number; length: number };
+}
+
+/**
+ * Read part of an object, or read it only if it changed. `null` means not set, so a route can pass
+ * `request.headers.get(...)` straight in.
+ * @see node_modules/@upstash/blob/docs/bucket/reading.mdx
+ */
+export interface GetOptions {
+  /**
+   * `{ offset, length }`, `{ offset }` to the end, `{ suffix }` for the last bytes, or a `Range`
+   * header value. A header value that is not one byte range (several ranges, another unit,
+   * malformed) is ignored and the whole object comes back. A range that starts at or past the end
+   * throws `range_not_satisfiable`; one that runs past the end is cut short.
+   */
+  range?: { offset: number; length?: number } | { suffix: number } | string | null;
+  /** An etag, a list of them or `*`, weak or strong: throws `not_modified` when one matches. */
+  ifNoneMatch?: string | null;
+  /** Throws `not_modified` when the object has not changed since. Ignored when `ifNoneMatch` is set. */
+  ifModifiedSince?: Date | null;
+  /** An etag, a list of them or `*`, compared strongly: throws `conflict` when none matches. */
+  ifMatch?: string | null;
+  /** Throws `conflict` when the object changed since. */
+  ifUnmodifiedSince?: Date | null;
 }
 
 export interface SignedReadUrlOptions {
@@ -452,14 +482,35 @@ export class Bucket {
 
   /* ----------------------------------------------------------------- read */
 
-  /** @see node_modules/@upstash/blob/docs/bucket/reading.mdx */
-  async get(path: string): Promise<BlobDownload> {
-    const res = await this.r2.fetch({ method: 'GET', path });
+  /**
+   * Throws `not_modified` (304) when an `ifNoneMatch` or `ifModifiedSince` says the caller's copy is
+   * current, `range_not_satisfiable` (416) when the range starts at or past the end, and `conflict`
+   * when an `ifMatch` or `ifUnmodifiedSince` fails.
+   * @see node_modules/@upstash/blob/docs/bucket/reading.mdx
+   */
+  async get(path: string, options: GetOptions = {}): Promise<BlobDownload> {
+    const headers = conditionHeaders(options);
+    const range = rangeHeader(options.range);
+    if (range !== undefined) headers.range = range;
+    const res = await this.r2.fetch({ method: 'GET', path, headers });
+    if (res.status === 304) {
+      await res.body?.cancel();
+      throw new BlobError('not_modified', { etag: res.headers.get('etag') ?? undefined });
+    }
+    if (res.status === 416) {
+      await res.body?.cancel();
+      // Storage does not say how long the object is, and a route answers a 416 with it.
+      const size = unsatisfiedSize(res.headers.get('content-range')) ?? (await this.r2.head(path).catch(() => undefined))?.size;
+      throw new BlobError('range_not_satisfiable', { message: `the range ${range} starts at or past the end of ${path}`, size });
+    }
     if (!res.ok) throw await errorFromResponse(res);
     try {
       const head = headFromHeaders(res.headers);
-      const blob = this.r2.blobObject(path, head.size, head.etag, head.uploadedAt);
-      return { ...blob, contentType: head.contentType, metadata: head.metadata, body: res.body ?? new Blob([]).stream() };
+      const part = res.status === 206 ? contentRange(res.headers.get('content-range')) : undefined;
+      if (part && part.length !== head.size) throw new BlobError('request_failed', { message: 'storage answered a range whose length disagrees with its Content-Range' });
+      const blob = this.r2.blobObject(path, part?.size ?? head.size, head.etag, head.uploadedAt);
+      const body = res.body ?? new Blob([]).stream();
+      return { ...blob, contentType: head.contentType, metadata: head.metadata, body, ...(part ? { range: { offset: part.offset, length: part.length } } : {}) };
     } catch (error) {
       await res.body?.cancel().catch(() => {});
       throw error;

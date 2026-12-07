@@ -169,6 +169,216 @@ describe('object read metadata', () => {
   });
 });
 
+describe('get: range and conditions', () => {
+  // Answers like storage does: 206 with Content-Range for a range, 304 on a matching If-None-Match.
+  const TEN = '0123456789';
+  const storage = (call: Call): Response => {
+    if (call.method === 'HEAD') return new Response(null, { headers: { 'content-length': '10', etag: '"e1"' } });
+    const inm = call.headers.get('if-none-match');
+    if (inm !== null && (inm === '*' || inm.split(',').some((t) => t.trim().replace(/^W\//, '') === '"e1"'))) {
+      return new Response(null, { status: 304, headers: { etag: '"e1"' } });
+    }
+    const im = call.headers.get('if-match');
+    if (im !== null && im !== '"e1"') return new Response('<Error><Code>PreconditionFailed</Code></Error>', { status: 412 });
+    const range = call.headers.get('range');
+    if (range === null) return new Response(TEN, { headers: { 'content-length': '10', etag: '"e1"', 'content-type': 'text/plain' } });
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range)!;
+    let first = m[1] === '' ? 10 - Number(m[2]) : Number(m[1]);
+    const last = m[1] === '' || m[2] === '' ? 9 : Math.min(Number(m[2]), 9);
+    first = Math.max(first, 0);
+    if (first >= 10 || (m[1] === '' && m[2] === '0')) return new Response('<Error><Code>InvalidRange</Code></Error>', { status: 416 });
+    return new Response(TEN.slice(first, last + 1), {
+      status: 206,
+      headers: { 'content-length': String(last - first + 1), 'content-range': `bytes ${first}-${last}/10`, etag: '"e1"', 'content-type': 'text/plain' },
+    });
+  };
+  const sent = (name: string) => r2Calls().filter((c) => c.method === 'GET').map((c) => c.headers.get(name));
+
+  test('each range form becomes one byte range, and the answer keeps the whole size', async () => {
+    r2Handler = storage;
+    const cases: Array<[Parameters<Bucket['get']>[1], string, { offset: number; length: number }, string]> = [
+      [{ range: { offset: 2, length: 3 } }, 'bytes=2-4', { offset: 2, length: 3 }, '234'],
+      [{ range: { offset: 7 } }, 'bytes=7-', { offset: 7, length: 3 }, '789'],
+      [{ range: { suffix: 3 } }, 'bytes=-3', { offset: 7, length: 3 }, '789'],
+      [{ range: { suffix: 20 } }, 'bytes=-20', { offset: 0, length: 10 }, TEN],
+      [{ range: { offset: 5, length: 100 } }, 'bytes=5-104', { offset: 5, length: 5 }, '56789'],
+      [{ range: 'bytes=0-3' }, 'bytes=0-3', { offset: 0, length: 4 }, '0123'],
+      [{ range: ' BYTES = 0-3 ' }, 'bytes=0-3', { offset: 0, length: 4 }, '0123'],
+    ];
+    for (const [options, header, range, text] of cases) {
+      calls = [];
+      const d = await bucket().get('a.txt', options);
+      expect(sent('range')).toEqual([header]);
+      expect(d.range).toEqual(range);
+      expect(d.size).toBe(10);
+      expect(d.etag).toBe('"e1"');
+      expect(await new Response(d.body).text()).toBe(text);
+    }
+  });
+
+  test('a Range header that is not one byte range is ignored, and the whole object comes back', async () => {
+    r2Handler = storage;
+    for (const range of [null, undefined, '', 'bytes=0-1,4-5', 'items=0-1', 'bytes=abc', 'bytes=', 'bytes=-', 'bytes=3-1', 'foo']) {
+      calls = [];
+      const d = await bucket().get('a.txt', { range });
+      expect(sent('range')).toEqual([null]);
+      expect(d.range).toBeUndefined();
+      expect(d.size).toBe(10);
+      expect(await new Response(d.body).text()).toBe(TEN);
+    }
+  });
+
+  test('a length past the largest exact number reads to the end', async () => {
+    r2Handler = storage;
+    await bucket().get('a.txt', { range: { offset: 2, length: Number.MAX_SAFE_INTEGER } });
+    expect(sent('range')).toEqual(['bytes=2-']);
+    calls = [];
+    await bucket().get('a.txt', { range: 'bytes=2-99999999999999999999999' });
+    expect(sent('range')).toEqual(['bytes=2-99999999999999999999999']);
+  });
+
+  test('numbers that are not a whole count, and values that could add a header, are refused before any request', async () => {
+    r2Handler = storage;
+    const bad: Parameters<Bucket['get']>[1][] = [
+      { range: { offset: -1 } },
+      { range: { offset: 1.5 } },
+      { range: { offset: Number.NaN } },
+      { range: { offset: 0, length: 0 } },
+      { range: { offset: 0, length: -2 } },
+      { range: { suffix: 0 } },
+      { range: { suffix: 2.5 } },
+      { range: { offset: 0, suffix: 3 } as never },
+      { range: {} as never },
+      { range: 5 as never },
+      { range: 'bytes=0-3\r\nx-amz-meta-a: b' },
+      { ifNoneMatch: '"e1"\r\nx: y' },
+      { ifMatch: '"e1"\n' },
+      { ifMatch: '"é"' },
+      { ifMatch: '' },
+      { ifModifiedSince: new Date('garbage') },
+      { ifUnmodifiedSince: 'Mon, 07 Dec 2026 17:06:23 GMT' as never },
+    ];
+    for (const options of bad) {
+      calls = [];
+      await expect(bucket().get('a.txt', options)).rejects.toMatchObject({ code: 'invalid_input', status: 400 });
+      expect(r2Calls()).toHaveLength(0);
+    }
+  });
+
+  test('a current copy throws not_modified with the etag; a stale one reads the object', async () => {
+    r2Handler = storage;
+    for (const ifNoneMatch of ['"e1"', 'W/"e1"', '"zz", "e1"', '*']) {
+      const e = await bucket()
+        .get('a.txt', { ifNoneMatch })
+        .catch((x) => x);
+      expect(BlobError.is(e)).toBe(true);
+      expect(e).toMatchObject({ code: 'not_modified', status: 304, etag: '"e1"' });
+      expect(BlobError.fromJSON(e.toJSON())).toMatchObject({ code: 'not_modified', etag: '"e1"' });
+    }
+    const d = await bucket().get('a.txt', { ifNoneMatch: '"old"', ifModifiedSince: null, ifMatch: null, ifUnmodifiedSince: undefined });
+    expect(await new Response(d.body).text()).toBe(TEN);
+  });
+
+  test('dates go out as HTTP dates, and an empty ifNoneMatch means not set', async () => {
+    r2Handler = storage;
+    const when = new Date('2026-12-07T17:06:23.456Z');
+    await bucket().get('a.txt', { ifModifiedSince: when, ifUnmodifiedSince: when, ifNoneMatch: '' });
+    expect(sent('if-modified-since')).toEqual(['Mon, 07 Dec 2026 17:06:23 GMT']);
+    expect(sent('if-unmodified-since')).toEqual(['Mon, 07 Dec 2026 17:06:23 GMT']);
+    expect(sent('if-none-match')).toEqual([null]);
+  });
+
+  test('a failed ifMatch is a conflict, and it is checked before the range', async () => {
+    r2Handler = storage;
+    await expect(bucket().get('a.txt', { ifMatch: '"old"', range: { offset: 50 } })).rejects.toMatchObject({ code: 'conflict' });
+    const d = await bucket().get('a.txt', { ifMatch: '"e1"', range: { offset: 8 } });
+    expect(await new Response(d.body).text()).toBe('89');
+  });
+
+  test('a condition wins over a range: a current copy is not_modified even when the range is outside', async () => {
+    r2Handler = storage;
+    await expect(bucket().get('a.txt', { ifNoneMatch: '"e1"', range: { offset: 50 } })).rejects.toMatchObject({ code: 'not_modified' });
+    const d = await bucket().get('a.txt', { ifNoneMatch: '"old"', range: { offset: 0, length: 2 } });
+    expect(d.range).toEqual({ offset: 0, length: 2 });
+  });
+
+  test('a range at or past the end throws range_not_satisfiable carrying the size', async () => {
+    r2Handler = storage;
+    for (const range of [{ offset: 10 }, { offset: 10, length: 3 }, { offset: 99 }, 'bytes=20-30', 'bytes=-0']) {
+      calls = [];
+      const e = await bucket()
+        .get('a.txt', { range })
+        .catch((x) => x);
+      expect(e).toMatchObject({ code: 'range_not_satisfiable', status: 416, size: 10 });
+      expect(e.toJSON().size).toBe(10);
+      expect(r2Calls().map((c) => c.method)).toEqual(['GET', 'HEAD']);
+    }
+  });
+
+  test('the size comes from storage when it says, and is absent when nothing can tell', async () => {
+    r2Handler = (call) => new Response('<Error><Code>InvalidRange</Code></Error>', { status: 416, headers: call.method === 'GET' ? { 'content-range': 'bytes */42' } : {} });
+    expect(
+      await bucket()
+        .get('a.txt', { range: { offset: 50 } })
+        .catch((x) => x),
+    ).toMatchObject({ code: 'range_not_satisfiable', size: 42 });
+    expect(r2Calls().map((c) => c.method)).toEqual(['GET']);
+
+    // Deleted between the read and the look-up: still a 416, just without a size.
+    r2Handler = (call) => (call.method === 'HEAD' ? new Response(null, { status: 404 }) : new Response('<Error><Code>InvalidRange</Code></Error>', { status: 416 }));
+    const e = await bucket()
+      .get('a.txt', { range: { offset: 50 } })
+      .catch((x) => x);
+    expect(e.code).toBe('range_not_satisfiable');
+    expect(e.size).toBeUndefined();
+  });
+
+  test('a 206 without a usable Content-Range is an error, and its body is released', async () => {
+    for (const contentRange of [null, 'bytes 0-3/*', 'bytes 0-3', 'bytes 3-1/10', 'bytes 0-9/5', 'bytes 0-2/10']) {
+      let cancelled = false;
+      r2Handler = () =>
+        new Response(new ReadableStream({ cancel() { cancelled = true; } }), {
+          status: 206,
+          headers: { 'content-length': '4', etag: '"e1"', ...(contentRange === null ? {} : { 'content-range': contentRange }) },
+        });
+      await expect(bucket().get('a.txt', { range: { offset: 0, length: 4 } })).rejects.toMatchObject({ code: 'request_failed' });
+      expect(cancelled).toBe(true);
+    }
+  });
+
+  test('a storage that ignores the range answers the whole object, without range', async () => {
+    r2Handler = () => new Response(TEN, { headers: { 'content-length': '10', etag: '"e1"' } });
+    const d = await bucket().get('a.txt', { range: { offset: 2, length: 2 } });
+    expect(d.range).toBeUndefined();
+    expect(d.size).toBe(10);
+  });
+
+  test('a re-minted credential and a retry send the same range and conditions again', async () => {
+    resetCredentialCaches();
+    const asked: Array<[string | null, string | null]> = [];
+    let n = 0;
+    r2Handler = (call) => {
+      asked.push([call.headers.get('range'), call.headers.get('if-none-match')]);
+      n++;
+      if (n === 1) return new Response('<Error><Code>ExpiredToken</Code></Error>', { status: 403 });
+      if (n === 2) return new Response('<Error/>', { status: 503, headers: { 'retry-after': '0' } });
+      return storage(call);
+    };
+    const d = await bucket().get('a.txt', { range: { offset: 1, length: 2 }, ifNoneMatch: '"old"' });
+    expect(await new Response(d.body).text()).toBe('12');
+    expect(mints).toBe(2);
+    expect(asked).toEqual(Array(3).fill(['bytes=1-2', '"old"']));
+    // Each attempt is signed with the range and the condition, so neither can be dropped in transit.
+    for (const c of r2Calls()) expect(c.headers.get('authorization')).toMatch(/SignedHeaders=[^,]*if-none-match;range;/);
+  });
+
+  test('without options get sends no range and no condition', async () => {
+    r2Handler = storage;
+    await bucket().get('a.txt');
+    for (const h of ['range', 'if-none-match', 'if-match', 'if-modified-since', 'if-unmodified-since']) expect(sent(h)).toEqual([null]);
+  });
+});
+
 describe('credential cache', () => {
   test('is keyed by token, so a per-request fromEnv() does not mint per request', async () => {
     resetCredentialCaches();
