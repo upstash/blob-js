@@ -648,13 +648,14 @@ test('server upload 413 is too_large', async () => {
   const upload = hook.current.upload!;
   expect(upload.status).toBe('error');
   expect(upload.status === 'error' && upload.error.code).toBe('too_large');
-  expect(upload.status === 'error' && upload.error.message).toContain('4.5MB');
+  expect(upload.status === 'error' && upload.error.message).toBe('The file is too large');
+  expect(upload.status === 'error' && upload.error.hint).toContain('4.5MB');
   expect(upload.pending).toBe(false);
   expect(upload.error?.code).toBe('too_large');
   expect(upload.response).toBeUndefined();
 });
 
-test('server upload 500 with an error string becomes request_failed carrying it', async () => {
+test('server upload 500 with an error string becomes request_failed with the words on the hint, not shown', async () => {
   const errors: any[] = [];
   const hook = await render(() => useServerUpload('/api/avatar', { onError: (u) => errors.push(u) }));
   await act(async () => {
@@ -662,14 +663,41 @@ test('server upload 500 with an error string becomes request_failed carrying it'
   });
   const xhr = await nextXhr();
   await act(async () => {
-    xhr.respond(500, {}, JSON.stringify({ error: 'nope' }));
+    xhr.respond(500, {}, JSON.stringify({ error: 'connect ECONNREFUSED 10.0.0.5:5432' }));
   });
   await flush();
   const upload = hook.current.upload!;
   expect(upload.status === 'error' && upload.error.code).toBe('request_failed');
-  expect(upload.status === 'error' && upload.error.message).toBe('Nope');
+  expect(upload.status === 'error' && upload.error.message).toBe('Upload failed. Try again');
+  expect(upload.status === 'error' && upload.error.hint).toBe('the route answered 500 Internal Server Error: connect ECONNREFUSED 10.0.0.5:5432');
   expect(upload.status === 'error' && upload.error.status).toBe(500);
   expect(errors).toHaveLength(1);
+});
+
+test("server upload 4xx shows the route's own words", async () => {
+  const hook = await render(() => useServerUpload('/api/avatar'));
+  await act(async () => {
+    hook.current.start({ file: png() });
+  });
+  const xhr = await nextXhr();
+  await act(async () => {
+    xhr.respond(400, {}, JSON.stringify({ error: 'Pick a square image' }));
+  });
+  await flush();
+  expect(hook.current.upload!.status === 'error' && hook.current.upload!.error.message).toBe('Pick a square image');
+});
+
+test('server upload ignores a framework reason phrase and uses the plain message for the status', async () => {
+  const hook = await render(() => useServerUpload('/api/avatar'));
+  await act(async () => {
+    hook.current.start({ file: png() });
+  });
+  const fastify = await nextXhr();
+  await act(async () => {
+    fastify.respond(401, {}, JSON.stringify({ statusCode: 401, error: 'Unauthorized', message: 'Unauthorized' }));
+  });
+  await flush();
+  expect(hook.current.upload!.status === 'error' && hook.current.upload!.error.message).toBe('Sign in to upload');
 });
 
 test('server upload cancel aborts the request and reports canceled', async () => {
@@ -740,7 +768,23 @@ test('server upload start with a nullish file or body returns null', async () =>
   expect(hook.current.uploads).toHaveLength(0);
 });
 
-test('server upload request_failed falls back to statusText when the body carries no error', async () => {
+test('server upload: a bare status reads as plain words, with the status on the hint', async () => {
+  const hook = await render(() => useServerUpload('/api/avatar'));
+  await act(async () => {
+    hook.current.start({ file: png() });
+  });
+  const xhr = await nextXhr();
+  await act(async () => {
+    xhr.respond(401);
+  });
+  await flush();
+  const upload = hook.current.upload!;
+  expect(upload.status === 'error' && upload.error.code).toBe('unauthorized');
+  expect(upload.status === 'error' && upload.error.message).toBe('Sign in to upload');
+  expect(upload.status === 'error' && upload.error.hint).toContain('401');
+});
+
+test('server upload request_failed gets a plain message, with the status on the hint, when the body carries no error', async () => {
   const hook = await render(() => useServerUpload('/api/avatar'));
   await act(async () => {
     hook.current.start({ file: png() });
@@ -752,7 +796,8 @@ test('server upload request_failed falls back to statusText when the body carrie
   await flush();
   const upload = hook.current.upload!;
   expect(upload.status === 'error' && upload.error.code).toBe('request_failed');
-  expect(upload.status === 'error' && upload.error.message).toBe('Internal Server Error');
+  expect(upload.status === 'error' && upload.error.message).toBe('Upload failed. Try again');
+  expect(upload.status === 'error' && upload.error.hint).toBe('the route answered 500 Internal Server Error');
   expect(upload.status === 'error' && upload.error.status).toBe(500);
 });
 

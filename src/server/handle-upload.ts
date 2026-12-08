@@ -1,4 +1,4 @@
-import { BlobError } from '../shared/errors.ts';
+import { BlobError, USER_MESSAGE, aboutFile, isFromStorage, markStorage, userMessageForStatus } from '../shared/errors.ts';
 import { UPLOAD_PROTOCOL } from '../shared/protocol.ts';
 import type { UploadFile, WireBeginResponse, WireEndResponse, WireLanded, ServedConstraints, WireConstraintsResponse, WirePart, WirePartsResponse } from '../shared/types.ts';
 import { cacheControl, overLimit, parseSize, type CacheOption, type Size } from '../shared/units.ts';
@@ -100,7 +100,7 @@ const TOKEN_TTL_MS = 7 * 86_400_000;
 const LIMITS_MAX_AGE = 60;
 
 export function handleUpload(options: InternalUploadOptions): InternalUploadHandlers {
-  const r2 = r2Of(options.bucket);
+  const r2 = fromStorage(r2Of(options.bucket));
   const routeConstraints = resolveConstraints(options.constraints);
   const routeId = options.id;
   const GET = constraintsEndpoint(routeConstraints);
@@ -110,7 +110,7 @@ export function handleUpload(options: InternalUploadOptions): InternalUploadHand
     const details: ErrorDetails = {};
     try {
       const body = await request.json().catch(() => undefined);
-      if (!body || typeof body !== 'object' || typeof body.phase !== 'string') throw new BlobError('invalid_input', { message: 'expected a JSON body with a phase' });
+      if (!body || typeof body !== 'object' || typeof body.phase !== 'string') throw new BlobError('invalid_input', { message: USER_MESSAGE.later, hint: 'expected a JSON body with a phase' });
       switch (body.phase) {
         case 'begin':
           return answer(await begin(request, body, details));
@@ -121,17 +121,17 @@ export function handleUpload(options: InternalUploadOptions): InternalUploadHand
         case 'cancel':
           return answer(await cancel(body, details));
         default:
-          throw new BlobError('invalid_input', { message: `unknown phase ${String(body.phase)}` });
+          throw new BlobError('invalid_input', { message: USER_MESSAGE.later, hint: `unknown phase ${String(body.phase)}` });
       }
     } catch (e) {
-      return await answerError(e, request, options.onError, details);
+      return await answerError(e, request, options.onError, details, forBrowser);
     }
   };
 
   async function begin(request: Request, body: any, details: ErrorDetails): Promise<WireBeginResponse> {
     const file = readFile(body.file);
     details.file = file;
-    if (file.size === 0) throw new BlobError('empty_body');
+    if (file.size === 0) throw new BlobError('empty_body', { message: aboutFile(file.name, 'is empty') });
     // The browser sends the file's first bytes so a mislabelled file is refused here, before a
     // multipart exists and before onBeforeUpload has written anything down, rather than after the
     // whole upload. This is ergonomics and not a control: the part bodies never reach this server,
@@ -147,9 +147,14 @@ export function handleUpload(options: InternalUploadOptions): InternalUploadHand
     try {
       presignableKey(decided.path);
     } catch (e) {
-      // uniquePath keeps the browser's filename as given, so a "../" in the path can be the client's.
-      if (BlobError.is(e)) throw e;
-      throw new BlobError('invalid_input', { message: e instanceof Error ? e.message : String(e), cause: e });
+      // uniquePath keeps the browser's filename as given, so the bad segment can be the client's; only
+      // then does renaming the file help.
+      const said = e instanceof Error ? e.message : String(e);
+      throw new BlobError('invalid_input', {
+        message: nameUsable(file.name) ? USER_MESSAGE.later : `${file.name ? `the name ${file.name}` : 'this file name'} can't be used. Rename the file and try again`,
+        hint: `onBeforeUpload returned the path ${JSON.stringify(decided.path)}: ${said}`,
+        cause: e,
+      });
     }
     details.path = decided.path;
     details.state = decided.state;
@@ -171,9 +176,17 @@ export function handleUpload(options: InternalUploadOptions): InternalUploadHand
     const metadata = decided.metadata ?? {};
     details.metadata = metadata;
     if (Object.hasOwn(metadata, UPLOAD_MARKER)) {
-      throw new BlobError('invalid_input', { message: `metadata.${UPLOAD_MARKER} is reserved by the SDK` });
+      throw new BlobError('invalid_input', { message: USER_MESSAGE.later, hint: `metadata.${UPLOAD_MARKER} is reserved by the SDK` });
     }
-    const headers: Record<string, string> = { 'content-type': file.type, 'cache-control': cache, ...metaHeaders(metadata) };
+    let meta: Record<string, string>;
+    try {
+      meta = metaHeaders(metadata);
+    } catch (e) {
+      // The metadata is the app's, and its rules are the developer's to read.
+      if (!BlobError.is(e)) throw e;
+      throw new BlobError(e.code, { message: USER_MESSAGE.later, hint: `${e.message}${e.hint ? `: ${e.hint}` : ''}`, cause: e });
+    }
+    const headers: Record<string, string> = { 'content-type': file.type, 'cache-control': cache, ...meta };
 
     // The path is onBeforeUpload's to decide, so the multipart cannot be created before it runs; a
     // create that fails afterwards is told back to the app, with the path it reserved, through onError.
@@ -184,7 +197,8 @@ export function handleUpload(options: InternalUploadOptions): InternalUploadHand
       try {
         uploadId = await r2.createMultipart(decided.path, headers);
       } catch (e) {
-        throw BlobError.is(e) ? e : new BlobError('request_failed', { message: 'could not start the upload', status: 502, cause: e });
+        // A raw error's text stays on cause: the hint is sent to the browser.
+        throw BlobError.is(e) ? e : new BlobError('request_failed', { message: USER_MESSAGE.later, hint: 'could not start the multipart upload', status: 502, cause: e });
       }
     } else {
       headers[UPLOAD_MARKER_HEADER] = id;
@@ -241,9 +255,9 @@ export function handleUpload(options: InternalUploadOptions): InternalUploadHand
     const expected = partCount(t.size, t.partSize);
     let list: WireLanded[] = Array.isArray(body.parts) ? body.parts : [];
     if (list.length !== expected && t.uploadId) list = (await r2.listParts(t.path, t.uploadId)).map(({ n, etag }) => ({ n, etag }));
-    if (list.length !== expected) throw new BlobError('invalid_input', { message: `expected ${expected} parts, ${list.length} landed` });
+    if (list.length !== expected) throw new BlobError('invalid_input', { message: USER_MESSAGE.retry, hint: `expected ${expected} parts, ${list.length} landed` });
     for (const p of list) {
-      if (!Number.isInteger(p?.n) || typeof p.etag !== 'string') throw new BlobError('invalid_input', { message: 'parts must be [{ n, etag }]' });
+      if (!Number.isInteger(p?.n) || typeof p.etag !== 'string') throw new BlobError('invalid_input', { message: USER_MESSAGE.later, hint: 'parts must be [{ n, etag }]' });
     }
     // Kept for discard(): it is what says the object still holds this upload's bytes and not a later
     // upload's, which matters whenever onBeforeUpload returns a stable path. For a multipart that is
@@ -262,13 +276,13 @@ export function handleUpload(options: InternalUploadOptions): InternalUploadHand
     }
 
     const head = await r2.head(t.path);
-    if (!head) throw new BlobError('not_found', { message: 'the upload never landed' });
+    if (!head) throw new BlobError('not_found', { message: USER_MESSAGE.retry, hint: 'the upload never landed: storage has no object from it at the path' });
     if (!t.uploadId) {
       // A single PUT stored the object itself, so there is nothing to complete and a retried 'end'
       // is idempotent for free -- but also nothing that says the object at this path came from this
       // upload rather than from a stale token, a concurrent upload or whatever was there before.
       // The marker signed into the PUT is that proof, and it is what a refusal below deletes on.
-      if (head.metadata[UPLOAD_MARKER] !== t.id) throw new BlobError('not_found', { message: 'the upload never landed' });
+      if (head.metadata[UPLOAD_MARKER] !== t.id) throw new BlobError('not_found', { message: USER_MESSAGE.retry, hint: 'the upload never landed: storage has no object from it at the path' });
       delete head.metadata[UPLOAD_MARKER];
       completedEtag = head.etag;
     }
@@ -280,7 +294,7 @@ export function handleUpload(options: InternalUploadOptions): InternalUploadHand
     // which is why the byte check moved to phase 'begin', where refusing costs nothing.
     if (head.size !== t.size) {
       await discard(t.path, completedEtag);
-      throw new BlobError('signature_mismatch', { message: `stored ${head.size} bytes, ${t.size} were declared` });
+      throw new BlobError('signature_mismatch', { message: 'The file changed while it was uploading. Pick it again', hint: `stored ${head.size} bytes, ${t.size} were declared` });
     }
 
     const blob = { ...r2.blobObject(t.path, head.size, head.etag, head.uploadedAt), contentType: head.contentType };
@@ -355,10 +369,10 @@ export function handleUpload(options: InternalUploadOptions): InternalUploadHand
   }
 
   async function verify(token: unknown, details: ErrorDetails): Promise<TokenPayload> {
-    if (typeof token !== 'string') throw new BlobError('invalid_input', { message: 'completionToken is required' });
+    if (typeof token !== 'string') throw new BlobError('invalid_input', { message: USER_MESSAGE.later, hint: 'completionToken is required' });
     const t = await verifyToken(token, tokenKey());
-    if (!t || t.b !== r2.bucketId || t.r !== routeId) throw new BlobError('forbidden', { message: 'completionToken is not valid for this route' });
-    if (t.exp < Date.now()) throw new BlobError('forbidden', { message: 'completionToken has expired' });
+    if (!t || t.b !== r2.bucketId || t.r !== routeId) throw new BlobError('forbidden', { message: USER_MESSAGE.later, hint: 'completionToken is not valid for this route' });
+    if (t.exp < Date.now()) throw new BlobError('forbidden', { message: 'The upload took too long. Start it again', hint: 'completionToken has expired' });
     details.path = t.path;
     details.state = t.ctx;
     return t;
@@ -419,18 +433,27 @@ function answer(body: object): Response {
  * Every refusal leaves a route as BlobError.toJSON(), so the browser rebuilds it with its code
  * intact and callers switch on error.code instead of reading status numbers and message text.
  */
-export async function answerError(e: unknown, request: Request, onError: ErrorMapper | undefined, details: ErrorDetails = {}): Promise<Response> {
+export async function answerError(
+  e: unknown,
+  request: Request,
+  onError: ErrorMapper | undefined,
+  details: ErrorDetails = {},
+  forBrowser: (e: unknown) => unknown = (x) => x,
+): Promise<Response> {
+  // onError sees the error as thrown; only the default answer is rewritten for the browser.
   if (onError) {
     const mapped = await onError(e, request, details);
     if (mapped instanceof Response) return mapped;
     if (BlobError.is(mapped)) return Response.json(mapped.toJSON(), { status: mapped.status });
   }
-  if (BlobError.is(e)) return Response.json(e.toJSON(), { status: e.status });
+  const shown = forBrowser(e);
+  if (BlobError.is(shown)) return Response.json(shown.toJSON(), { status: shown.status });
   const status = statusOf(e);
   if (status !== undefined) {
     // An auth check that threw its own 401 reaches the browser as code 'unauthorized', so a caller
     // can tell a dead session from a rejected file without reading status numbers.
-    const err = BlobError.fromStatus(status, { message: messageOf(e) });
+    // A 5xx's words are a crash's (an internal URL, a connection error), so they stay on the hint.
+    const err = BlobError.fromStatus(status, status >= 500 ? { message: userMessageForStatus(status), hint: messageOf(e) } : { message: messageOf(e) });
     return Response.json(err.toJSON(), { status });
   }
   // Anything else is the app's bug: let the framework log it rather than mask it as a 500.
@@ -461,12 +484,12 @@ export function constraintsEndpoint(routeConstraints: ResolvedConstraints): (req
  */
 export async function validateInput(schema: StandardSchema<any, any> | undefined, raw: unknown): Promise<unknown> {
   if (!schema) {
-    if (raw !== undefined) throw new BlobError('invalid_input', { message: 'this route takes no input' });
+    if (raw !== undefined) throw new BlobError('invalid_input', { message: USER_MESSAGE.later, hint: 'this route takes no input' });
     return undefined;
   }
   const result = await schema['~standard'].validate(raw);
   if (result.issues) {
-    throw new BlobError('invalid_input', { message: result.issues.map((i) => (i.path?.length ? `${i.path.map((p) => (typeof p === 'object' ? String(p.key) : String(p))).join('.')}: ` : '') + i.message).join('; ') });
+    throw new BlobError('invalid_input', { message: USER_MESSAGE.later, hint: result.issues.map((i) => (i.path?.length ? `${i.path.map((p) => (typeof p === 'object' ? String(p.key) : String(p))).join('.')}: ` : '') + i.message).join('; ') });
   }
   return result.value;
 }
@@ -485,9 +508,9 @@ export function resolveConstraints(constraints: UploadConstraints | undefined): 
 
 export function enforce(constraints: ResolvedConstraints, file: UploadFile, head?: Uint8Array): void {
   if (constraints.maxSize !== undefined && file.size > constraints.maxSize) {
-    throw new BlobError('too_large', { message: `${file.name} is ${overLimit(file.size, constraints.maxSize)}` });
+    throw new BlobError('too_large', { message: aboutFile(file.name, `is ${overLimit(file.size, constraints.maxSize)}`) });
   }
-  if (constraints.contentTypes) checkContentType(file.type, head, constraints.contentTypes);
+  if (constraints.contentTypes) checkContentType(file.type, head, constraints.contentTypes, file.name);
 }
 
 /** The leading bytes a browser may send at 'begin', base64. Anything unreadable is simply no head. */
@@ -507,10 +530,60 @@ function readHead(raw: unknown): Uint8Array | undefined {
 function readFile(raw: unknown): UploadFile {
   const f = raw as Record<string, unknown> | undefined;
   if (!f || typeof f !== 'object' || typeof f.name !== 'string' || !Number.isInteger(f.size) || (f.size as number) < 0) {
-    throw new BlobError('invalid_input', { message: 'file must be { name, type, size }' });
+    throw new BlobError('invalid_input', { message: USER_MESSAGE.later, hint: 'file must be { name, type, size }' });
   }
   const type = typeof f.type === 'string' && f.type ? f.type.toLowerCase().split(';')[0]!.trim() : 'application/octet-stream';
   return { name: f.name, type, size: f.size as number };
+}
+
+/**
+ * Every call on the bucket, marked as storage's if it throws, so the route can tell its own refusals
+ * from a storage, signing or credential failure the person uploading can do nothing about.
+ */
+function fromStorage<T extends object>(target: T): T {
+  return new Proxy(target, {
+    get(t, key, receiver) {
+      const value = Reflect.get(t, key, receiver);
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        try {
+          const out = value.apply(t, args);
+          return out instanceof Promise ? out.catch((e: unknown) => Promise.reject(markStorage(e))) : out;
+        } catch (e) {
+          throw markStorage(e);
+        }
+      };
+    },
+  });
+}
+
+/**
+ * A storage failure as the browser should see it: "try again later", with what storage said on the
+ * hint. Its code is kept, except 'unauthorized' and 'forbidden': a rejected bucket token would read
+ * as the user's session ending.
+ */
+function forBrowser(e: unknown): unknown {
+  // A raw throw stays a throw, so the framework still logs a storage outage.
+  if (!isFromStorage(e) || !BlobError.is(e)) return e;
+  // The status and retryAfter are kept: they are what the browser's retry policy reads, and that
+  // policy is right about storage's statuses.
+  return new BlobError(e.code === 'unauthorized' || e.code === 'forbidden' ? 'request_failed' : e.code, {
+    message: USER_MESSAGE.later,
+    hint: `storage failed: ${e.code}: ${e.message}${e.hint ? ` (${e.hint})` : ''}`,
+    status: e.status,
+    retryAfter: e.retryAfter,
+    cause: e,
+  });
+}
+
+/** Whether a file's own name would make a valid path segment, so a refusal of the path is not its fault. */
+function nameUsable(name: string): boolean {
+  try {
+    presignableKey(name);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** An app error that named an HTTP status meant it; anything else is a bug and stays a throw. */

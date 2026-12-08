@@ -102,6 +102,64 @@ export interface BlobErrorOptions {
   cause?: unknown;
 }
 
+/**
+ * What the person uploading reads. Upload errors reach a page as e.message, so these say what
+ * happened and what to do next in plain words; the technical cause goes on e.hint for the developer.
+ */
+export const USER_MESSAGE = {
+  retry: 'Upload failed. Try again',
+  later: 'Upload failed. Try again later',
+  offline: 'Could not connect. Check your connection and try again',
+} as const;
+
+/**
+ * The message for a route that answered with a bare status and no message of its own. The status
+ * itself goes on the hint, where the developer looks.
+ */
+const USER_MESSAGE_FOR_STATUS: Partial<Record<number, string>> = {
+  401: 'Sign in to upload',
+  403: "You don't have permission to upload this",
+  413: 'The file is too large',
+  429: 'Too many uploads right now. Try again in a moment',
+};
+
+export function userMessageForStatus(status: number): string {
+  return USER_MESSAGE_FOR_STATUS[status] ?? (status >= 500 || status === 0 ? USER_MESSAGE.retry : USER_MESSAGE.later);
+}
+
+/**
+ * Errors from storage, the signing service and the credential exchange. A route that hits one has
+ * nothing to tell the person uploading beyond "try again later": the bucket token, CORS, or a
+ * storage outage is the developer's to fix, and its own code (a rejected bucket token is
+ * 'unauthorized') would otherwise read as the user's session ending.
+ */
+const FROM_STORAGE = new WeakSet<object>();
+
+export function markStorage<E>(e: E): E {
+  if (typeof e === 'object' && e !== null) FROM_STORAGE.add(e);
+  return e;
+}
+
+export function isFromStorage(e: unknown): boolean {
+  return typeof e === 'object' && e !== null && FROM_STORAGE.has(e);
+}
+
+/** Logs e.hint in development, so a developer sees the cause the page shows only as "try again". */
+export function warnDev(e: BlobError): void {
+  if (!e.hint || !isDevelopment()) return;
+  console.warn(`[@upstash/blob] ${e.message}: ${e.hint}`);
+}
+
+function isDevelopment(): boolean {
+  // Written as the literal process.env.NODE_ENV so a bundler inlines it; with no bundler and no
+  // process, nothing is logged.
+  try {
+    return process.env.NODE_ENV === 'development';
+  } catch {
+    return false;
+  }
+}
+
 const MARK = Symbol.for('@upstash/blob/BlobError');
 
 /**
@@ -112,6 +170,16 @@ const MARK = Symbol.for('@upstash/blob/BlobError');
  * user picked.
  */
 const OPENS_WITH_IDENTIFIER = /^[a-z][\w+*-]*[./][\w.+*/-]*/;
+
+/**
+ * A sentence about a file, opening with its name when that reads as the name: 'cat.png is empty'.
+ * A name sentence case would raise ('notes' would print as 'Notes') goes after 'The file' instead.
+ */
+export function aboutFile(name: string, rest: string): string {
+  if (!name) return `the file ${rest}`;
+  const sentence = `${name} ${rest}`;
+  return sentenceCase(sentence).startsWith(name) ? sentence : `the file ${sentence}`;
+}
 
 function sentenceCase(message: string): string {
   if (OPENS_WITH_IDENTIFIER.test(message)) return message;
@@ -134,12 +202,10 @@ export class BlobError extends Error {
 
   constructor(code: BlobErrorCode, options: BlobErrorOptions | string = {}) {
     const o = typeof options === 'string' ? { message: options } : options;
-    const raw = o.message ?? DEFAULT_MESSAGE[code];
     const hint = o.hint ?? DEFAULT_HINT[code];
-    // The fold is decided on the message as written: the hint is lowercase, and a message that
-    // already carries it has just had its own first letter raised.
-    const base = sentenceCase(raw);
-    super(hint && !raw.includes(hint) ? `${base} (${hint})` : base, o.cause === undefined ? undefined : { cause: o.cause });
+    // The hint stays on e.hint and out of the message: the message is what a page shows, and the
+    // hint is written for the developer.
+    super(sentenceCase(o.message ?? DEFAULT_MESSAGE[code]), o.cause === undefined ? undefined : { cause: o.cause });
     this.name = 'BlobError';
     this.code = code;
     this.status = o.status ?? STATUS[code];
