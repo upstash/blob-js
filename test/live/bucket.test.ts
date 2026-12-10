@@ -102,6 +102,49 @@ describe('put', () => {
     const ok = await pub.put(p('once'), 'four', { ifUnchanged: first.etag });
     expect(ok.size).toBe(4);
   });
+
+  test('sha256: storage stores a matching body and refuses any other, leaving the path as it was', async () => {
+    const data = bytes(70_000, 9);
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+    const hex = [...digest].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const wrong = '0'.repeat(64);
+
+    await expect(priv.put(p('sum.bin'), data, { sha256: wrong })).rejects.toMatchObject({ code: 'checksum_mismatch', status: 400 });
+    expect(await priv.exists(p('sum.bin'))).toBe(false);
+
+    const stored = await priv.put(p('sum.bin'), new Blob([data]).stream(), { sha256: hex.toUpperCase(), size: data.byteLength, contentTypes: ['application/octet-stream'], maxSize: '1mb' });
+    expect(new Uint8Array(await new Response((await priv.get(p('sum.bin'))).body).arrayBuffer())).toEqual(data);
+
+    // A refused write over an existing object leaves it untouched, raw bytes or streamed.
+    await expect(priv.put(p('sum.bin'), bytes(70_000, 10), { sha256: digest })).rejects.toMatchObject({ code: 'checksum_mismatch' });
+    await expect(priv.put(p('sum.bin'), new Blob([bytes(70_000, 10)]).stream(), { sha256: digest.buffer, size: 70_000 })).rejects.toMatchObject({ code: 'checksum_mismatch' });
+    expect((await priv.info(p('sum.bin'))).etag).toBe(stored.etag);
+
+    // It composes with the conditional writes, and an empty body has a digest too.
+    await expect(priv.put(p('sum.bin'), data, { sha256: hex, allowOverwrite: false })).rejects.toMatchObject({ code: 'already_exists' });
+    expect((await priv.put(p('sum.bin'), data, { sha256: hex, ifUnchanged: stored.etag })).size).toBe(70_000);
+    const empty = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+    expect((await priv.put(p('sum-empty'), '', { sha256: empty, allowOverwrite: false })).size).toBe(0);
+    await expect(priv.put(p('sum-empty-2'), '', { sha256: hex })).rejects.toMatchObject({ code: 'checksum_mismatch' });
+  });
+
+  test('sha256 keeps a body over the multipart threshold one PUT', async () => {
+    const data = bytes(17_000_000, 11);
+    const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', data))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const blob = await priv.put(p('sum-big.bin'), new Blob([data]).stream(), { sha256: hex, size: data.byteLength });
+    // A multipart etag carries a -<parts> suffix; a single PUT's is the plain MD5.
+    expect(blob.etag).toMatch(/^"[0-9a-f]{32}"$/);
+    await expect(priv.put(p('sum-big-2.bin'), data, { sha256: '0'.repeat(64) })).rejects.toMatchObject({ code: 'checksum_mismatch' });
+    expect(await priv.exists(p('sum-big-2.bin'))).toBe(false);
+  });
+
+  test('a streamed body shorter or longer than its declared size is invalid_input and stores nothing', async () => {
+    const data = bytes(70_000, 12);
+    await expect(pub.put(p('short'), new Blob([data]).stream(), { size: 70_100 })).rejects.toMatchObject({ code: 'invalid_input' });
+    await expect(pub.put(p('long'), new Blob([data]).stream(), { size: 69_000, maxSize: '1mb' })).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(await pub.exists(p('short'))).toBe(false);
+    expect(await pub.exists(p('long'))).toBe(false);
+  });
 });
 
 describe('read', () => {
