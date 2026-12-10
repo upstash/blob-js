@@ -175,6 +175,59 @@ export function sizedBody(source: ReadableStream<Uint8Array>, size: number): Siz
   return { stream, failure: () => failed?.error };
 }
 
+/**
+ * What a failed fetch of a sized body should throw: the body's own failure when it had one, since
+ * the runtime reports it as something else, then a BlobError the fetch carried.
+ */
+export function unwrapBodyError(e: unknown, failure: unknown): unknown {
+  if (BlobError.is(failure)) return failure;
+  if (BlobError.is(e)) return e;
+  if (e && typeof e === 'object' && BlobError.is((e as { cause?: unknown }).cause)) return (e as { cause: BlobError }).cause;
+  return e;
+}
+
+export interface PartRequestBody {
+  body: Uint8Array<ArrayBuffer> | Blob | ReadableStream<Uint8Array>;
+  size: number;
+  /** Set for a streamed body: what failed it while it was being sent. */
+  failure?: () => unknown;
+}
+
+/**
+ * One part's body. Bytes and a Blob go out as they are, so a failed attempt can be sent again; a
+ * stream or a Request is sent once, held to its declared length the way put() holds a single PUT,
+ * which on Workers is also what makes the runtime send that length.
+ */
+export async function partBody(body: PutBody, declared: number | undefined): Promise<PartRequestBody> {
+  if (declared !== undefined && !(Number.isSafeInteger(declared) && declared >= 0)) {
+    throw new BlobError('invalid_input', { message: `size: expected a whole number of bytes, got ${String(declared)}` });
+  }
+  const mismatch = (size: number): never => {
+    throw new BlobError('invalid_input', { message: `body is ${size} bytes, ${declared} were declared` });
+  };
+  let bytes: Uint8Array<ArrayBuffer> | Blob | undefined;
+  if (typeof body === 'string') bytes = enc.encode(body);
+  else if (body instanceof ArrayBuffer) bytes = new Uint8Array(body);
+  // A view over a SharedArrayBuffer cannot be a fetch body; copied, it can.
+  else if (ArrayBuffer.isView(body)) bytes = body.buffer instanceof ArrayBuffer ? new Uint8Array(body.buffer, body.byteOffset, body.byteLength) : new Uint8Array(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+  else if (typeof Blob !== 'undefined' && body instanceof Blob) bytes = body;
+  if (bytes !== undefined) {
+    const size = bytes instanceof Uint8Array ? bytes.byteLength : bytes.size;
+    if (declared !== undefined && declared !== size) mismatch(size);
+    return { body: bytes, size };
+  }
+  const resolved = resolveBody(body);
+  const size = resolved.size ?? declared;
+  if (size === undefined) throw new BlobError('length_required', { hint: 'pass { size } for a stream, so the part can be sent with its length' });
+  if (declared !== undefined && declared !== size) mismatch(size);
+  if (size === 0) {
+    await expectEmpty(resolved.stream);
+    return { body: new Uint8Array(), size };
+  }
+  const sent = sizedBody(resolved.stream, size);
+  return { body: sent.stream, size, failure: sent.failure };
+}
+
 /** For a body declared empty: read to its end, so one that is not fails rather than being stored as nothing. */
 export async function expectEmpty(stream: ReadableStream<Uint8Array>): Promise<void> {
   const reader = stream.getReader();
