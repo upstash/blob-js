@@ -102,6 +102,49 @@ describe('put', () => {
     const ok = await pub.put(p('once'), 'four', { ifUnchanged: first.etag });
     expect(ok.size).toBe(4);
   });
+
+  test('sha256: storage stores a matching body and refuses any other, leaving the path as it was', async () => {
+    const data = bytes(70_000, 9);
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+    const hex = [...digest].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const wrong = '0'.repeat(64);
+
+    await expect(priv.put(p('sum.bin'), data, { sha256: wrong })).rejects.toMatchObject({ code: 'checksum_mismatch', status: 400 });
+    expect(await priv.exists(p('sum.bin'))).toBe(false);
+
+    const stored = await priv.put(p('sum.bin'), new Blob([data]).stream(), { sha256: hex.toUpperCase(), size: data.byteLength, contentTypes: ['application/octet-stream'], maxSize: '1mb' });
+    expect(new Uint8Array(await new Response((await priv.get(p('sum.bin'))).body).arrayBuffer())).toEqual(data);
+
+    // A refused write over an existing object leaves it untouched, raw bytes or streamed.
+    await expect(priv.put(p('sum.bin'), bytes(70_000, 10), { sha256: digest })).rejects.toMatchObject({ code: 'checksum_mismatch' });
+    await expect(priv.put(p('sum.bin'), new Blob([bytes(70_000, 10)]).stream(), { sha256: digest.buffer, size: 70_000 })).rejects.toMatchObject({ code: 'checksum_mismatch' });
+    expect((await priv.info(p('sum.bin'))).etag).toBe(stored.etag);
+
+    // It composes with the conditional writes, and an empty body has a digest too.
+    await expect(priv.put(p('sum.bin'), data, { sha256: hex, allowOverwrite: false })).rejects.toMatchObject({ code: 'already_exists' });
+    expect((await priv.put(p('sum.bin'), data, { sha256: hex, ifUnchanged: stored.etag })).size).toBe(70_000);
+    const empty = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+    expect((await priv.put(p('sum-empty'), '', { sha256: empty, allowOverwrite: false })).size).toBe(0);
+    await expect(priv.put(p('sum-empty-2'), '', { sha256: hex })).rejects.toMatchObject({ code: 'checksum_mismatch' });
+  });
+
+  test('sha256 keeps a body over the multipart threshold one PUT', async () => {
+    const data = bytes(17_000_000, 11);
+    const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', data))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const blob = await priv.put(p('sum-big.bin'), new Blob([data]).stream(), { sha256: hex, size: data.byteLength });
+    // A multipart etag carries a -<parts> suffix; a single PUT's is the plain MD5.
+    expect(blob.etag).toMatch(/^"[0-9a-f]{32}"$/);
+    await expect(priv.put(p('sum-big-2.bin'), data, { sha256: '0'.repeat(64) })).rejects.toMatchObject({ code: 'checksum_mismatch' });
+    expect(await priv.exists(p('sum-big-2.bin'))).toBe(false);
+  });
+
+  test('a streamed body shorter or longer than its declared size is invalid_input and stores nothing', async () => {
+    const data = bytes(70_000, 12);
+    await expect(pub.put(p('short'), new Blob([data]).stream(), { size: 70_100 })).rejects.toMatchObject({ code: 'invalid_input' });
+    await expect(pub.put(p('long'), new Blob([data]).stream(), { size: 69_000, maxSize: '1mb' })).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(await pub.exists(p('short'))).toBe(false);
+    expect(await pub.exists(p('long'))).toBe(false);
+  });
 });
 
 describe('read', () => {
@@ -184,6 +227,90 @@ describe('read', () => {
     // The agent's clock, to the second.
     expect(Math.abs(capped.expiresAt.getTime() - (Date.now() + 600_000))).toBeLessThan(5_000);
     expect((await fetch(capped.url)).status).toBe(200);
+  });
+});
+
+describe('get: range and conditions', () => {
+  const TEN = '0123456789';
+  const text = async (d: { body: ReadableStream<Uint8Array> }) => new Response(d.body).text();
+  const failure = (promise: Promise<unknown>) => promise.then(() => undefined, (e: unknown) => e as BlobError);
+
+  test('each range form reads its part and keeps the whole size', async () => {
+    await priv.put(p('range/ten.txt'), TEN, { contentType: 'text/plain' });
+    const cases: Array<[Parameters<typeof priv.get>[1], { offset: number; length: number } | undefined, string]> = [
+      [{ range: { offset: 2, length: 3 } }, { offset: 2, length: 3 }, '234'],
+      [{ range: { offset: 7 } }, { offset: 7, length: 3 }, '789'],
+      [{ range: { suffix: 3 } }, { offset: 7, length: 3 }, '789'],
+      [{ range: { suffix: 20 } }, { offset: 0, length: 10 }, TEN],
+      [{ range: { offset: 5, length: 100 } }, { offset: 5, length: 5 }, '56789'],
+      [{ range: { offset: 9, length: 1 } }, { offset: 9, length: 1 }, '9'],
+      [{ range: 'bytes=0-3' }, { offset: 0, length: 4 }, '0123'],
+      [{ range: 'BYTES=0-3' }, { offset: 0, length: 4 }, '0123'],
+      [{ range: 'bytes=0-1,4-5' }, undefined, TEN],
+      [{ range: 'items=0-1' }, undefined, TEN],
+      [{ range: 'bytes=3-1' }, undefined, TEN],
+      [{ range: null }, undefined, TEN],
+    ];
+    for (const [options, range, body] of cases) {
+      const d = await priv.get(p('range/ten.txt'), options);
+      expect(d.range).toEqual(range);
+      expect(d.size).toBe(10);
+      expect(d.contentType).toBe('text/plain');
+      expect(await text(d)).toBe(body);
+    }
+  });
+
+  test('a range at or past the end, or on an empty object, is range_not_satisfiable with the size', async () => {
+    await priv.put(p('range/ten.txt'), TEN);
+    await priv.put(p('range/empty.txt'), new Uint8Array(0));
+    for (const range of [{ offset: 10 }, { offset: 10, length: 1 }, { offset: 20, length: 5 }, 'bytes=-0']) {
+      expect(await failure(priv.get(p('range/ten.txt'), { range }))).toMatchObject({ code: 'range_not_satisfiable', status: 416, size: 10 });
+    }
+    for (const range of [{ offset: 0 }, { offset: 0, length: 65536 }, { suffix: 5 }]) {
+      expect(await failure(priv.get(p('range/empty.txt'), { range }))).toMatchObject({ code: 'range_not_satisfiable', size: 0 });
+    }
+    expect(await text(await priv.get(p('range/empty.txt'), { range: 'bytes=0-1,4-5' }))).toBe('');
+    await expect(priv.get(p('range/missing.txt'), { range: { offset: 0 } })).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  test('every etag the SDK returns comes back as not_modified, weak, listed or not', async () => {
+    const put = await priv.put(p('range/etag.txt'), TEN);
+    const parts = await priv.put(p('range/parts.txt'), TEN, { multipart: true });
+    const info = await priv.info(p('range/etag.txt'));
+    const listed = (await priv.list({ prefix: p('range/etag.txt') })).blobs[0]!;
+    const got = await priv.get(p('range/etag.txt'));
+    await got.body.cancel();
+    for (const etag of [put.etag, info.etag, listed.etag, got.etag]) expect(etag).toBe(put.etag);
+    for (const ifNoneMatch of [put.etag, `W/${put.etag}`, `"stale", ${put.etag}`, `W/"stale", W/${put.etag}`, '*']) {
+      expect(await failure(priv.get(p('range/etag.txt'), { ifNoneMatch }))).toMatchObject({ code: 'not_modified', status: 304, etag: put.etag });
+    }
+    expect(await failure(priv.get(p('range/parts.txt'), { ifNoneMatch: parts.etag }))).toMatchObject({ code: 'not_modified', etag: parts.etag });
+    expect(await text(await priv.get(p('range/etag.txt'), { ifNoneMatch: '"stale"' }))).toBe(TEN);
+    expect(await text(await priv.get(p('range/parts.txt'), { range: { offset: 4, length: 2 } }))).toBe('45');
+  });
+
+  test('ifModifiedSince, ifMatch and ifUnmodifiedSince, alone and with a range', async () => {
+    const { etag } = await pub.put(p('range/cond.txt'), TEN);
+    const { uploadedAt } = await pub.info(p('range/cond.txt'));
+    const before = new Date(uploadedAt.getTime() - 60_000);
+    const path = p('range/cond.txt');
+
+    expect(await failure(pub.get(path, { ifModifiedSince: uploadedAt }))).toMatchObject({ code: 'not_modified', etag });
+    expect(await text(await pub.get(path, { ifModifiedSince: before }))).toBe(TEN);
+    // If-None-Match decides when both are sent, as a browser sends them.
+    expect(await text(await pub.get(path, { ifNoneMatch: '"stale"', ifModifiedSince: uploadedAt }))).toBe(TEN);
+
+    expect(await text(await pub.get(path, { ifMatch: etag }))).toBe(TEN);
+    expect(await text(await pub.get(path, { ifMatch: `"stale", ${etag}` }))).toBe(TEN);
+    for (const ifMatch of [`W/${etag}`, '"stale"']) expect(await failure(pub.get(path, { ifMatch }))).toMatchObject({ code: 'conflict' });
+    expect(await failure(pub.get(path, { ifUnmodifiedSince: before }))).toMatchObject({ code: 'conflict' });
+
+    expect(await failure(pub.get(path, { range: { offset: 0, length: 4 }, ifNoneMatch: etag }))).toMatchObject({ code: 'not_modified' });
+    expect(await failure(pub.get(path, { range: { offset: 50 }, ifNoneMatch: etag }))).toMatchObject({ code: 'not_modified' });
+    expect(await failure(pub.get(path, { range: { offset: 0, length: 4 }, ifMatch: '"stale"' }))).toMatchObject({ code: 'conflict' });
+    const part = await pub.get(path, { range: { offset: 0, length: 4 }, ifNoneMatch: '"stale"', ifMatch: etag });
+    expect(part.range).toEqual({ offset: 0, length: 4 });
+    expect(await text(part)).toBe('0123');
   });
 });
 

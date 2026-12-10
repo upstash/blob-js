@@ -20,7 +20,8 @@ blob.etag;
 await bucket.get('avatars/me.png');          // record + ReadableStream body
 await bucket.info('avatars/me.png');         // same record, no bytes
 await bucket.exists('avatars/me.png');       // false instead of a throw
-await bucket.list({ prefix: 'avatars/', limit: 100 });   // { blobs, cursor }
+await bucket.list({ prefix: 'avatars/', limit: 100 });   // { blobs, folders, cursor }
+await bucket.list({ prefix: 'photos/', delimiter: '/' }); // folders: ['photos/2026/', ...]
 await bucket.copy('tmp/9f3c', 'avatars/7.png');
 await bucket.move('tmp/9f3c', 'avatars/7.png', { contentType: 'image/png' });
 await bucket.del('a.png');                   // or ['a.png', 'b.png'], or { prefix: 'tmp/' }
@@ -29,11 +30,23 @@ await bucket.updateJson<Settings>('u/7.json', (prev) => ({ ...(prev ?? {}), them
 
 - `get` and `info` throw `not_found` rather than returning `undefined`; `list` returns keys, sizes,
   etags and urls, without metadata. `cursor` is set only while more remains.
+- `get(path, { range, ifNoneMatch, ifModifiedSince, ifMatch, ifUnmodifiedSince })` reads part of an
+  object or reads it only if it changed. `range` is `{ offset, length }`, `{ offset }`, `{ suffix }`
+  or a request's `Range` header; a partial answer sets `download.range` and keeps `size` the whole
+  object's. A current copy throws `not_modified` (304, with `etag`), a range starting at or past the
+  end throws `range_not_satisfiable` (416, with `size`), and a failed `ifMatch` throws `conflict`.
 - A body over 16 MB goes up as multipart; `{ multipart: '100mb' | true | false }` moves the line.
-  `allowOverwrite: false` and `ifUnchanged` are single-PUT only.
+  `allowOverwrite: false`, `ifUnchanged`, `md5`, `sha1` and `sha256` are single-PUT only.
+- `{ sha256 }`, `{ sha1 }` or `{ md5 }` (hex or the raw bytes, one per write) has storage check the
+  body: a mismatch throws `checksum_mismatch` and nothing is stored. The SDK does not hash the body
+  itself. `info` and `get` report a stored `sha256` or `sha1` back, as hex.
+- `{ downloadAs, encoding, language }` on `put`, `signedUploadUrl`, `copy`, `move` and `multipart`
+  store `Content-Disposition: attachment`, `Content-Encoding` and `Content-Language`; `info` and
+  `get` read them back. `encoding` labels bytes already compressed: the SDK does not compress, and
+  `get` returns the bytes as stored.
 - `updateJson` is a compare-and-set loop (`If-Match`, or `If-None-Match: *` when nothing is there),
   retried on conflict with a short jittered pause, up to `maxAttempts` times (default 6).
-- `copy` and `move` take `{ contentType, cache, metadata }`; whatever is not given is carried over
+- `copy` and `move` take `{ contentType, cache, metadata, downloadAs, encoding, language }`; whatever is not given is carried over
   from the source. Storage has no rename, so `move` is a copy plus a delete: a failed delete throws
   `move_left_a_copy`, destination kept.
 - `del({ prefix: '' })` needs `all: true`. A partial array delete throws `partial_delete`.
@@ -41,6 +54,36 @@ await bucket.updateJson<Settings>('u/7.json', (prev) => ({ ...(prev ?? {}), them
 - `cache` takes `'immutable'`, `'revalidate'`, `'no-store'`, a duration, or a verbatim header.
 - `Bucket.fromEnv()` reads `UPSTASH_BLOB_TOKEN`. It takes the constructor's options alone,
   `fromEnv({ cache: 'immutable' })`, or a variable name first, `fromEnv('MEDIA_TOKEN', { cache })`.
+
+### Serving a file from your route
+
+```ts
+export async function GET(request: Request) {
+  const user = await auth(request); // your own auth
+  if (!user) return new Response('Unauthorized', { status: 401 });
+  return bucket.serve(request, `users/${user.id}/video.mp4`);
+}
+```
+
+`serve(request, path, { headers?, downloadAs? })` answers like a static file server: `Range` (206,
+416), `If-Range`, `If-None-Match` / `If-Modified-Since` (304), `If-Match` / `If-Unmodified-Since`
+(412), HEAD, and 405 for other methods, with the type, length, etag, cache and download headers the
+file was stored with. A missing file is a 404 Response; other storage errors throw.
+
+### Multipart, step by step
+
+```ts
+const upload = await bucket.multipart('videos/big.mp4', { contentType: 'video/mp4' });
+const p1 = await upload.uploadPart(1, chunk1);                 // now...
+const later = await bucket.multipart('videos/big.mp4', upload.uploadId); // ...or in a later job
+const link = await bucket.signedUploadUrl('videos/big.mp4', { uploadId: upload.uploadId, part: 2 }); // client PUTs part 2
+const parts = await later.parts();                             // keep it: a retried complete needs it
+await later.complete(parts);                                   // or abort()
+```
+
+Every part but the last must be the same size, at least 5 MiB, and the last no larger; storage
+refuses anything else at `complete()` with `invalid_input`, and the upload survives to be fixed.
+`put()` does all of this for one body in one call.
 
 ### Signed URLs
 
@@ -194,6 +237,8 @@ Use the API below; you do not need to read `src/`. Bundled docs are in
 | Bytes that must pass through your route | an ordinary route with `bucket.put`, plus `useServerUpload` |
 | Private downloads | `bucket.signedReadUrl(path)` (`url` is undefined on a private bucket) |
 | Read, list, delete, copy | `bucket.get`, `info`, `list`, `del`, `copy`, `move` |
+| Serve a private file from your own route (video seeking, 304s) | `bucket.serve(request, path)` |
+| A file sent in parts across requests, or parts sent from a CLI | `bucket.multipart(path)` plus `signedUploadUrl(path, { uploadId, part })` |
 
 ### Recipe: private, signed-in browser uploads
 

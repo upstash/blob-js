@@ -169,6 +169,233 @@ describe('object read metadata', () => {
   });
 });
 
+describe('get: range and conditions', () => {
+  // Answers like storage does: 206 with Content-Range for a range, 304 on a matching If-None-Match.
+  const TEN = '0123456789';
+  const storage = (call: Call): Response => {
+    if (call.method === 'HEAD') return new Response(null, { headers: { 'content-length': '10', etag: '"e1"' } });
+    const inm = call.headers.get('if-none-match');
+    if (inm !== null && (inm === '*' || inm.split(',').some((t) => t.trim().replace(/^W\//, '') === '"e1"'))) {
+      return new Response(null, { status: 304, headers: { etag: '"e1"' } });
+    }
+    const im = call.headers.get('if-match');
+    if (im !== null && im !== '"e1"') return new Response('<Error><Code>PreconditionFailed</Code></Error>', { status: 412 });
+    const range = call.headers.get('range');
+    if (range === null) return new Response(TEN, { headers: { 'content-length': '10', etag: '"e1"', 'content-type': 'text/plain' } });
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range)!;
+    let first = m[1] === '' ? 10 - Number(m[2]) : Number(m[1]);
+    const last = m[1] === '' || m[2] === '' ? 9 : Math.min(Number(m[2]), 9);
+    first = Math.max(first, 0);
+    if (first >= 10 || (m[1] === '' && m[2] === '0')) return new Response('<Error><Code>InvalidRange</Code></Error>', { status: 416 });
+    return new Response(TEN.slice(first, last + 1), {
+      status: 206,
+      headers: { 'content-length': String(last - first + 1), 'content-range': `bytes ${first}-${last}/10`, etag: '"e1"', 'content-type': 'text/plain' },
+    });
+  };
+  const sent = (name: string) => r2Calls().filter((c) => c.method === 'GET').map((c) => c.headers.get(name));
+
+  test('each range form becomes one byte range, and the answer keeps the whole size', async () => {
+    r2Handler = storage;
+    const cases: Array<[Parameters<Bucket['get']>[1], string, { offset: number; length: number }, string]> = [
+      [{ range: { offset: 2, length: 3 } }, 'bytes=2-4', { offset: 2, length: 3 }, '234'],
+      [{ range: { offset: 7 } }, 'bytes=7-', { offset: 7, length: 3 }, '789'],
+      [{ range: { suffix: 3 } }, 'bytes=-3', { offset: 7, length: 3 }, '789'],
+      [{ range: { suffix: 20 } }, 'bytes=-20', { offset: 0, length: 10 }, TEN],
+      [{ range: { offset: 5, length: 100 } }, 'bytes=5-104', { offset: 5, length: 5 }, '56789'],
+      [{ range: 'bytes=0-3' }, 'bytes=0-3', { offset: 0, length: 4 }, '0123'],
+      [{ range: ' BYTES = 0-3 ' }, 'bytes=0-3', { offset: 0, length: 4 }, '0123'],
+    ];
+    for (const [options, header, range, text] of cases) {
+      calls = [];
+      const d = await bucket().get('a.txt', options);
+      expect(sent('range')).toEqual([header]);
+      expect(d.range).toEqual(range);
+      expect(d.size).toBe(10);
+      expect(d.etag).toBe('"e1"');
+      expect(await new Response(d.body).text()).toBe(text);
+    }
+  });
+
+  test('a Range header that is not one byte range is ignored, and the whole object comes back', async () => {
+    r2Handler = storage;
+    for (const range of [null, undefined, '', 'bytes=0-1,4-5', 'items=0-1', 'bytes=abc', 'bytes=', 'bytes=-', 'bytes=3-1', 'foo']) {
+      calls = [];
+      const d = await bucket().get('a.txt', { range });
+      expect(sent('range')).toEqual([null]);
+      expect(d.range).toBeUndefined();
+      expect(d.size).toBe(10);
+      expect(await new Response(d.body).text()).toBe(TEN);
+    }
+  });
+
+  test('bytes past ASCII a client can send are not an error: the range is ignored, the etag matches nothing', async () => {
+    r2Handler = storage;
+    const d = await bucket().get('a.txt', { range: 'bytes=0-1\u00e9', ifNoneMatch: 'W/"\u00e9", "e1"' });
+    expect(sent('range')).toEqual([null]);
+    expect(sent('if-none-match')).toEqual([null]);
+    expect(await new Response(d.body).text()).toBe(TEN);
+  });
+
+  test('an option spread in as undefined is not set', async () => {
+    r2Handler = storage;
+    const d = await bucket().get('a.txt', { range: { suffix: 2, offset: undefined, length: undefined } as never });
+    expect(sent('range')).toEqual(['bytes=-2']);
+    expect(await new Response(d.body).text()).toBe('89');
+  });
+
+  test('a length past the largest exact number reads to the end', async () => {
+    r2Handler = storage;
+    await bucket().get('a.txt', { range: { offset: 2, length: Number.MAX_SAFE_INTEGER } });
+    expect(sent('range')).toEqual(['bytes=2-']);
+    calls = [];
+    await bucket().get('a.txt', { range: 'bytes=2-99999999999999999999999' });
+    expect(sent('range')).toEqual(['bytes=2-99999999999999999999999']);
+  });
+
+  test('numbers that are not a whole count, and values that could add a header, are refused before any request', async () => {
+    r2Handler = storage;
+    const bad: Parameters<Bucket['get']>[1][] = [
+      { range: { offset: -1 } },
+      { range: { offset: 1.5 } },
+      { range: { offset: Number.NaN } },
+      { range: { offset: 0, length: 0 } },
+      { range: { offset: 0, length: -2 } },
+      { range: { suffix: 0 } },
+      { range: { suffix: 2.5 } },
+      { range: { offset: 0, suffix: 3 } as never },
+      { range: {} as never },
+      { range: 5 as never },
+      { range: 'bytes=0-3\u0100' },
+      { ifNoneMatch: 5 as never },
+      { range: 'bytes=0-3\r\nx-amz-meta-a: b' },
+      { ifNoneMatch: '"e1"\r\nx: y' },
+      { ifMatch: '"e1"\n' },
+      { ifMatch: '"é"' },
+      { ifMatch: '' },
+      { ifModifiedSince: new Date('garbage') },
+      { ifUnmodifiedSince: 'Mon, 07 Dec 2026 17:06:23 GMT' as never },
+    ];
+    for (const options of bad) {
+      calls = [];
+      await expect(bucket().get('a.txt', options)).rejects.toMatchObject({ code: 'invalid_input', status: 400 });
+      expect(r2Calls()).toHaveLength(0);
+    }
+  });
+
+  test('a current copy throws not_modified with the etag; a stale one reads the object', async () => {
+    r2Handler = storage;
+    for (const ifNoneMatch of ['"e1"', 'W/"e1"', '"zz", "e1"', '*']) {
+      const e = await bucket()
+        .get('a.txt', { ifNoneMatch })
+        .catch((x) => x);
+      expect(BlobError.is(e)).toBe(true);
+      expect(e).toMatchObject({ code: 'not_modified', status: 304, etag: '"e1"' });
+      expect(BlobError.fromJSON(e.toJSON())).toMatchObject({ code: 'not_modified', etag: '"e1"' });
+    }
+    const d = await bucket().get('a.txt', { ifNoneMatch: '"old"', ifModifiedSince: null, ifMatch: null, ifUnmodifiedSince: undefined });
+    expect(await new Response(d.body).text()).toBe(TEN);
+  });
+
+  test('dates go out as HTTP dates, and an empty ifNoneMatch means not set', async () => {
+    r2Handler = storage;
+    const when = new Date('2026-12-07T17:06:23.456Z');
+    await bucket().get('a.txt', { ifModifiedSince: when, ifUnmodifiedSince: when, ifNoneMatch: '' });
+    expect(sent('if-modified-since')).toEqual(['Mon, 07 Dec 2026 17:06:23 GMT']);
+    expect(sent('if-unmodified-since')).toEqual(['Mon, 07 Dec 2026 17:06:23 GMT']);
+    expect(sent('if-none-match')).toEqual([null]);
+  });
+
+  test('a failed ifMatch is a conflict, and it is checked before the range', async () => {
+    r2Handler = storage;
+    await expect(bucket().get('a.txt', { ifMatch: '"old"', range: { offset: 50 } })).rejects.toMatchObject({ code: 'conflict' });
+    const d = await bucket().get('a.txt', { ifMatch: '"e1"', range: { offset: 8 } });
+    expect(await new Response(d.body).text()).toBe('89');
+  });
+
+  test('a condition wins over a range: a current copy is not_modified even when the range is outside', async () => {
+    r2Handler = storage;
+    await expect(bucket().get('a.txt', { ifNoneMatch: '"e1"', range: { offset: 50 } })).rejects.toMatchObject({ code: 'not_modified' });
+    const d = await bucket().get('a.txt', { ifNoneMatch: '"old"', range: { offset: 0, length: 2 } });
+    expect(d.range).toEqual({ offset: 0, length: 2 });
+  });
+
+  test('a range at or past the end throws range_not_satisfiable carrying the size', async () => {
+    r2Handler = storage;
+    for (const range of [{ offset: 10 }, { offset: 10, length: 3 }, { offset: 99 }, 'bytes=20-30', 'bytes=-0']) {
+      calls = [];
+      const e = await bucket()
+        .get('a.txt', { range })
+        .catch((x) => x);
+      expect(e).toMatchObject({ code: 'range_not_satisfiable', status: 416, size: 10 });
+      expect(e.toJSON().size).toBe(10);
+      expect(r2Calls().map((c) => c.method)).toEqual(['GET', 'HEAD']);
+    }
+  });
+
+  test('the size comes from storage when it says, and is absent when nothing can tell', async () => {
+    r2Handler = (call) => new Response('<Error><Code>InvalidRange</Code></Error>', { status: 416, headers: call.method === 'GET' ? { 'content-range': 'bytes */42' } : {} });
+    expect(
+      await bucket()
+        .get('a.txt', { range: { offset: 50 } })
+        .catch((x) => x),
+    ).toMatchObject({ code: 'range_not_satisfiable', size: 42 });
+    expect(r2Calls().map((c) => c.method)).toEqual(['GET']);
+
+    // Deleted between the read and the look-up: still a 416, just without a size.
+    r2Handler = (call) => (call.method === 'HEAD' ? new Response(null, { status: 404 }) : new Response('<Error><Code>InvalidRange</Code></Error>', { status: 416 }));
+    const e = await bucket()
+      .get('a.txt', { range: { offset: 50 } })
+      .catch((x) => x);
+    expect(e.code).toBe('range_not_satisfiable');
+    expect(e.size).toBeUndefined();
+  });
+
+  test('a 206 without a usable Content-Range is an error, and its body is released', async () => {
+    for (const contentRange of [null, 'bytes 0-3/*', 'bytes 0-3', 'bytes 3-1/10', 'bytes 0-9/5', 'bytes 0-2/10']) {
+      let cancelled = false;
+      r2Handler = () =>
+        new Response(new ReadableStream({ cancel() { cancelled = true; } }), {
+          status: 206,
+          headers: { 'content-length': '4', etag: '"e1"', ...(contentRange === null ? {} : { 'content-range': contentRange }) },
+        });
+      await expect(bucket().get('a.txt', { range: { offset: 0, length: 4 } })).rejects.toMatchObject({ code: 'request_failed' });
+      expect(cancelled).toBe(true);
+    }
+  });
+
+  test('a storage that ignores the range answers the whole object, without range', async () => {
+    r2Handler = () => new Response(TEN, { headers: { 'content-length': '10', etag: '"e1"' } });
+    const d = await bucket().get('a.txt', { range: { offset: 2, length: 2 } });
+    expect(d.range).toBeUndefined();
+    expect(d.size).toBe(10);
+  });
+
+  test('a re-minted credential and a retry send the same range and conditions again', async () => {
+    resetCredentialCaches();
+    const asked: Array<[string | null, string | null]> = [];
+    let n = 0;
+    r2Handler = (call) => {
+      asked.push([call.headers.get('range'), call.headers.get('if-none-match')]);
+      n++;
+      if (n === 1) return new Response('<Error><Code>ExpiredToken</Code></Error>', { status: 403 });
+      if (n === 2) return new Response('<Error/>', { status: 503, headers: { 'retry-after': '0' } });
+      return storage(call);
+    };
+    const d = await bucket().get('a.txt', { range: { offset: 1, length: 2 }, ifNoneMatch: '"old"' });
+    expect(await new Response(d.body).text()).toBe('12');
+    expect(mints).toBe(2);
+    expect(asked).toEqual(Array(3).fill(['bytes=1-2', '"old"']));
+    // Each attempt is signed with the range and the condition, so neither can be dropped in transit.
+    for (const c of r2Calls()) expect(c.headers.get('authorization')).toMatch(/SignedHeaders=[^,]*if-none-match;range;/);
+  });
+
+  test('without options get sends no range and no condition', async () => {
+    r2Handler = storage;
+    await bucket().get('a.txt');
+    for (const h of ['range', 'if-none-match', 'if-match', 'if-modified-since', 'if-unmodified-since']) expect(sent(h)).toEqual([null]);
+  });
+});
+
 describe('credential cache', () => {
   test('is keyed by token, so a per-request fromEnv() does not mint per request', async () => {
     resetCredentialCaches();
@@ -872,6 +1099,216 @@ describe('multipart put', () => {
     scriptMultipart();
     expect((await bucket().put('small.bin', 'x')).etag).toBe('"single"');
     expect((await bucket().put('small.bin', 'x', { multipart: true })).etag).toBe('"done-4"');
+  });
+});
+
+describe('put sha256', () => {
+  // sha256('hello'), and the same 32 bytes as storage wants them in the header.
+  const HEX = '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824';
+  const B64 = 'LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=';
+  const BYTES = Uint8Array.from(HEX.match(/../g)!, (h) => parseInt(h, 16));
+  const puts = () => r2Calls().filter((c) => c.method === 'PUT');
+
+  test('hex in either case, an ArrayBuffer or a Uint8Array all go out as the base64 checksum header', async () => {
+    const { runInNewContext } = await import('node:vm');
+    const foreign = runInNewContext('(hex) => Uint8Array.from(hex.match(/../g), (h) => parseInt(h, 16))')(HEX) as Uint8Array;
+    expect(foreign instanceof Uint8Array).toBe(false);
+    for (const sha256 of [HEX, HEX.toUpperCase(), BYTES, BYTES.buffer.slice(0), Buffer.from(BYTES), foreign, foreign.buffer as ArrayBuffer]) {
+      resetCredentialCaches();
+      calls = [];
+      await bucket().put('a.txt', 'hello', { sha256 });
+      expect(puts().map((c) => c.headers.get('x-amz-checksum-sha256'))).toEqual([B64]);
+    }
+  });
+
+  test('without it no checksum header is sent', async () => {
+    resetCredentialCaches();
+    await bucket().put('a.txt', 'hello');
+    expect(puts()[0]!.headers.has('x-amz-checksum-sha256')).toBe(false);
+  });
+
+  test('anything but 64 hex characters or 32 bytes is invalid_input before any request', async () => {
+    resetCredentialCaches();
+    for (const sha256 of ['', HEX.slice(1), `${HEX}0`, `${HEX.slice(2)}zz`, B64, new Uint8Array(31), new ArrayBuffer(33), new Uint16Array(16), 42]) {
+      await expect(bucket().put('a.txt', 'hello', { sha256: sha256 as never })).rejects.toMatchObject({ code: 'invalid_input' });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test('a mismatch storage refuses is checksum_mismatch, on a streamed body too', async () => {
+    resetCredentialCaches();
+    r2Handler = () => new Response('<Error><Code>BadDigest</Code><Message>The SHA-256 checksum you specified did not match what we received.</Message></Error>', { status: 400 });
+    await expect(bucket().put('a.txt', 'hello', { sha256: HEX })).rejects.toMatchObject({ code: 'checksum_mismatch', status: 400 });
+    const stream = new Blob(['hello']).stream();
+    await expect(bucket().put('a.txt', stream, { sha256: HEX, size: 5, contentTypes: ['text/plain'], contentType: 'text/plain' })).rejects.toMatchObject({ code: 'checksum_mismatch' });
+  });
+
+  test('a body over the multipart threshold stays one PUT, and multipart: true is refused', async () => {
+    resetCredentialCaches();
+    await bucket().put('big.bin', new Uint8Array(17_000_000), { sha256: HEX });
+    expect(r2Calls().map((c) => c.method)).toEqual(['PUT']);
+    expect(puts()[0]!.headers.get('content-length')).toBe('17000000');
+    calls = [];
+    await expect(bucket().put('big.bin', 'x', { sha256: HEX, multipart: true })).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(calls).toEqual([]);
+  });
+
+  test('a body over the single-PUT cap is too_large before any request', async () => {
+    resetCredentialCaches();
+    const stream = new ReadableStream<Uint8Array>();
+    await expect(bucket().put('huge.bin', stream, { sha256: HEX, size: 6 * 1024 ** 3 })).rejects.toMatchObject({ code: 'too_large' });
+    await expect(bucket().put('huge.bin', stream, { ifUnchanged: '"e"', size: 6 * 1024 ** 3 })).rejects.toMatchObject({ code: 'too_large' });
+    expect(calls).toEqual([]);
+  });
+
+  test('it rides along with allowOverwrite: false, ifUnchanged and a zero-byte body', async () => {
+    resetCredentialCaches();
+    await bucket().put('a.txt', 'hello', { sha256: HEX, allowOverwrite: false });
+    await bucket().put('a.txt', 'hello', { sha256: HEX, ifUnchanged: '"e"' });
+    await bucket().put('empty', '', { sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' });
+    const [a, b, c] = puts();
+    expect([a!.headers.get('if-none-match'), a!.headers.get('x-amz-checksum-sha256')]).toEqual(['*', B64]);
+    expect([b!.headers.get('if-match'), b!.headers.get('x-amz-checksum-sha256')]).toEqual(['"e"', B64]);
+    expect([c!.headers.get('content-length'), c!.headers.get('x-amz-checksum-sha256')]).toEqual(['0', '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=']);
+  });
+});
+
+describe('put on a runtime with FixedLengthStream', () => {
+  // A stand-in for the Workers global: an identity stream that errors when the byte count is off, and
+  // remembers the length it was built with so the test can see that put() reached for it.
+  const built: number[] = [];
+  class FakeFixedLengthStream extends TransformStream<Uint8Array, Uint8Array> {
+    constructor(length: number) {
+      built.push(length);
+      let seen = 0;
+      super({
+        transform(chunk, c) {
+          seen += chunk.byteLength;
+          if (seen > length) throw new TypeError('body is longer than the declared length');
+          c.enqueue(chunk);
+        },
+        flush() {
+          if (seen !== length) throw new TypeError('body is shorter than the declared length');
+        },
+      });
+    }
+  }
+  const g = globalThis as { FixedLengthStream?: unknown };
+  beforeEach(() => {
+    built.length = 0;
+    g.FixedLengthStream = FakeFixedLengthStream;
+  });
+  afterAll(() => {
+    delete g.FixedLengthStream;
+  });
+  const sent = async (call: Call) => new Uint8Array(await new Response(call.init.body as BodyInit).arrayBuffer());
+
+  test('a single PUT body is piped through it with the declared length, whatever the body was', async () => {
+    resetCredentialCaches();
+    const bodies: [unknown, Record<string, unknown>][] = [
+      ['hello', {}],
+      [new Uint8Array(70_000), {}],
+      [new Blob(['hello']).stream(), { size: 5 }],
+      [new Blob(['hello']).stream(), { size: 5, contentTypes: ['text/plain'], contentType: 'text/plain', maxSize: 10 }],
+    ];
+    const bytes: Uint8Array[] = [];
+    r2Handler = async (call) => {
+      bytes.push(await sent(call));
+      return new Response('', { status: 200, headers: { etag: '"e"' } });
+    };
+    for (const [body, options] of bodies) await bucket().put('a.bin', body as never, options);
+    expect(built).toEqual([5, 70_000, 5, 5]);
+    expect(bytes.map((b) => b.byteLength)).toEqual([5, 70_000, 5, 5]);
+  });
+
+  test('a body shorter or longer than the declared size is invalid_input', async () => {
+    resetCredentialCaches();
+    r2Handler = async (call) => {
+      await sent(call);
+      return new Response('', { status: 200 });
+    };
+    await expect(bucket().put('a.bin', new Blob(['hell']).stream(), { size: 5 })).rejects.toMatchObject({ code: 'invalid_input', message: 'Body was 4 bytes, 5 were declared' });
+    await expect(bucket().put('a.bin', new Blob(['hello!']).stream(), { size: 5 })).rejects.toMatchObject({ code: 'invalid_input', message: 'Body is longer than the declared 5 bytes' });
+  });
+
+  test('so is one on a runtime without it, whatever the fetch reports instead', async () => {
+    delete g.FixedLengthStream;
+    resetCredentialCaches();
+    // Bun answers a short body with the refusal storage sends back; Node rejects the fetch.
+    r2Handler = async (call) => {
+      await sent(call).catch(() => {});
+      return new Response('<Error><Code>SignatureDoesNotMatch</Code></Error>', { status: 403 });
+    };
+    await expect(bucket().put('a.bin', new Blob(['hell']).stream(), { size: 5 })).rejects.toMatchObject({ code: 'invalid_input' });
+    r2Handler = async (call) => {
+      await sent(call);
+      return new Response('', { status: 200 });
+    };
+    await expect(bucket().put('a.bin', new Blob(['hello!']).stream(), { size: 5 })).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(built).toEqual([]);
+  });
+
+  test('an overrun that starts after the last declared byte is refused, not stored truncated', async () => {
+    // Storage answers as soon as it has content-length bytes and reads nothing after them.
+    const stored: number[] = [];
+    r2Handler = async (call) => {
+      const want = Number(call.headers.get('content-length'));
+      const reader = (call.init.body as ReadableStream<Uint8Array>).getReader();
+      let got = 0;
+      while (got < want) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        got += value.byteLength;
+      }
+      reader.releaseLock();
+      stored.push(got);
+      return new Response('', { status: 200, headers: { etag: '"e"' } });
+    };
+    const late = () =>
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new Uint8Array(5));
+          setTimeout(() => {
+            c.enqueue(new Uint8Array(1));
+            c.close();
+          }, 20);
+        },
+      });
+    for (const withFixedLength of [true, false]) {
+      if (!withFixedLength) delete g.FixedLengthStream;
+      resetCredentialCaches();
+      await expect(bucket().put('a.bin', late(), { size: 5 })).rejects.toMatchObject({ code: 'invalid_input', message: 'Body is longer than the declared 5 bytes' });
+    }
+    expect(stored).toEqual([]);
+    // An exact body still goes through with the source's end read before the last byte is sent.
+    resetCredentialCaches();
+    await bucket().put('a.bin', new Blob(['hello']).stream(), { size: 5 });
+    expect(stored).toEqual([5]);
+  });
+
+  test('a body declared empty that is not is refused before any request', async () => {
+    resetCredentialCaches();
+    await expect(bucket().put('a.bin', new Blob(['x']).stream(), { size: 0 })).rejects.toMatchObject({ code: 'invalid_input' });
+    const lying = new Request('https://x/', { method: 'POST', body: new Blob(['x']).stream(), headers: { 'content-length': '0' }, duplex: 'half' } as RequestInit);
+    await expect(bucket().put('a.bin', lying)).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(r2Calls()).toEqual([]);
+    await bucket().put('a.bin', new Blob([]).stream(), { size: 0 });
+    expect(r2Calls().map((c) => c.method)).toEqual(['PUT']);
+  });
+
+  test('a maxSize overrun mid-stream is too_large rather than the fetch error', async () => {
+    resetCredentialCaches();
+    r2Handler = async (call) => {
+      await sent(call);
+      return new Response('', { status: 200 });
+    };
+    await expect(bucket().put('a.bin', new Blob(['hello!']).stream(), { size: 5, maxSize: 5 })).rejects.toMatchObject({ code: 'too_large' });
+  });
+
+  test('a zero-byte body goes out as bytes, not through it', async () => {
+    resetCredentialCaches();
+    await bucket().put('empty', '');
+    expect(built).toEqual([]);
   });
 });
 

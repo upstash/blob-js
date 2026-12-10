@@ -22,6 +22,13 @@ export interface BlobHead {
   contentType: string;
   /** Verbatim from storage; absent when the object was stored without one. */
   cacheControl?: string;
+  /** Verbatim from storage, like cacheControl. */
+  contentDisposition?: string;
+  contentEncoding?: string;
+  contentLanguage?: string;
+  /** Hex, when the object was written with one: storage reports the digest it checked. */
+  sha256?: string;
+  sha1?: string;
   metadata: Record<string, string>;
   uploadedAt: Date;
 }
@@ -204,8 +211,11 @@ export class R2 {
     // Object reads need the stored representation for size checks and conditional writes.
     if (init.method.toUpperCase() === 'GET' || init.method.toUpperCase() === 'HEAD') headers['accept-encoding'] = 'identity';
     const body = init.body ?? undefined;
-    const extra: RequestInit & { duplex?: 'half' } = {};
+    const extra: RequestInit & { duplex?: 'half'; decompress?: boolean } = {};
     if (body instanceof ReadableStream) extra.duplex = 'half';
+    // Bun's own switch, ignored elsewhere: a body stored encoded is read again as stored (see get),
+    // and without it Bun logs a decompression error for the first answer it is cancelled on.
+    if (init.method.toUpperCase() === 'GET') extra.decompress = false;
     return [await fetch(url, { method: init.method, headers, body, signal: init.signal, ...extra }), c];
   }
 
@@ -328,7 +338,11 @@ export class R2 {
     return out;
   }
 
-  async completeMultipart(path: string, uploadId: string, parts: { n: number; etag: string }[], headers: Record<string, string> = {}): Promise<string> {
+  /**
+   * `explainParts` turns storage's refusal of the parts themselves into 'invalid_input' saying which
+   * rule they broke, for parts a caller cut rather than the SDK.
+   */
+  async completeMultipart(path: string, uploadId: string, parts: { n: number; etag: string }[], headers: Record<string, string> = {}, explainParts = false): Promise<string> {
     const body =
       '<CompleteMultipartUpload>' +
       [...parts]
@@ -338,10 +352,10 @@ export class R2 {
       '</CompleteMultipartUpload>';
     const res = await this.fetch({ method: 'POST', path, query: { uploadId }, headers: { 'content-type': 'application/xml', ...headers }, body });
     const xml = await res.text();
-    if (!res.ok) throw errorFromBody(res.status, xml);
+    if (!res.ok) throw (explainParts && partsRefused(xml)) || errorFromBody(res.status, xml);
     // A 200 can still carry an error document.
     const code = tag(xml, 'Code');
-    if (code) throw errorFromBody(500, xml);
+    if (code) throw (explainParts && partsRefused(xml)) || errorFromBody(500, xml);
     return decodeEntities(tag(xml, 'ETag') ?? '');
   }
 
@@ -433,9 +447,52 @@ export function headFromHeaders(h: Headers): BlobHead {
     etag: h.get('etag') ?? '',
     contentType: h.get('content-type') ?? 'application/octet-stream',
     cacheControl: h.get('cache-control') ?? undefined,
+    ...optional('contentDisposition', h.get('content-disposition')),
+    ...optional('contentEncoding', h.get('content-encoding')),
+    ...optional('contentLanguage', h.get('content-language')),
+    ...optional('sha256', digestHex(h.get('x-amz-checksum-sha256'), 32)),
+    ...optional('sha1', digestHex(h.get('x-amz-checksum-sha1'), 20)),
     metadata,
     uploadedAt: lm ? new Date(lm) : new Date(),
   };
+}
+
+// Absent rather than undefined, so a record without them compares equal to one built before they existed.
+function optional<K extends string>(key: K, value: string | null | undefined): { [P in K]?: string } {
+  return value ? ({ [key]: value } as { [P in K]?: string }) : {};
+}
+
+/** A checksum header is the digest base64; the SDK hands digests out as hex, the form put() takes. */
+function digestHex(value: string | null, length: number): string | undefined {
+  if (!value) return undefined;
+  let binary: string;
+  try {
+    binary = atob(value.trim());
+  } catch {
+    return undefined;
+  }
+  if (binary.length !== length) return undefined;
+  let out = '';
+  for (let i = 0; i < binary.length; i++) out += binary.charCodeAt(i).toString(16).padStart(2, '0');
+  return out;
+}
+
+// Measured 2026-12-10: parts under 5 MiB are EntityTooSmall, unequal parts or a last part larger
+// than the rest InvalidPart "All non-trailing parts must have the same length", and a part number or
+// etag that did not land InvalidPart "One or more of the specified parts could not be found". The
+// upload survives all three, so the caller can fix the list and complete again.
+const PART_RULES = 'every part but the last must be the same size, at least 5 MiB, and the last no larger';
+
+function partsRefused(xml: string): BlobError | undefined {
+  const code = tag(xml, 'Code');
+  const message = tag(xml, 'Message') ?? '';
+  const cause = message ? new Error(message) : undefined;
+  if (code === 'EntityTooSmall') return new BlobError('invalid_input', { message: 'storage refused the parts: one before the last is under 5 MiB', hint: PART_RULES, cause });
+  if (code === 'InvalidPart' && /same length/i.test(message)) return new BlobError('invalid_input', { message: 'storage refused the parts: they are not the same size', hint: PART_RULES, cause });
+  if (code === 'InvalidPart' || code === 'InvalidPartOrder') {
+    return new BlobError('invalid_input', { message: 'storage refused the parts: one of them did not land for this upload, or its etag is not the one it landed with', cause });
+  }
+  return undefined;
 }
 
 export async function errorFromResponse(res: Response): Promise<BlobError> {
@@ -456,6 +513,7 @@ export function errorFromBody(status: number, xml: string): BlobError {
   if (status === 429 || code === 'SlowDown' || code === 'TooManyRequests') return new BlobError('rate_limited', { message: 'storage rate limited the request' });
   if (status === 503) return new BlobError('not_ready');
   if (status === 413 || code === 'EntityTooLarge') return new BlobError('too_large');
+  if (code === 'BadDigest') return new BlobError('checksum_mismatch');
   return new BlobError('request_failed', {
     // Storage's own message is for whoever debugs the app, not for a user it would be shown to.
     message: `storage responded ${status}${code ? ` ${code}` : ''}`,
