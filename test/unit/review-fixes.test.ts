@@ -116,7 +116,30 @@ describe('serve', () => {
   });
 });
 
+describe('serve headers', () => {
+  test('every Set-Cookie in headers reaches the response', async () => {
+    r2Handler = () => new Response('x', { headers: { etag: '"v1"', 'content-length': '1', 'last-modified': LAST_MODIFIED } });
+    const headers = new Headers([
+      ['set-cookie', 'a=1'],
+      ['set-cookie', 'b=2'],
+      ['x-app', 'y'],
+    ]);
+    const res = await bucket().serve(new Request('https://app.test/f'), 'f', { headers });
+    expect(res.headers.getSetCookie()).toEqual(['a=1', 'b=2']);
+    expect(res.headers.get('x-app')).toBe('y');
+  });
+});
+
 describe('updateJson', () => {
+  test('a stored language put() would refuse is dropped, not a failure on every attempt', async () => {
+    r2Handler = (call) => {
+      if (call.method === 'PUT') return new Response('', { headers: { etag: '"v2"' } });
+      return new Response('{"n":1}', { headers: { etag: '"v1"', 'content-length': '7', 'content-language': 'en US (English)', 'last-modified': LAST_MODIFIED } });
+    };
+    await bucket().updateJson<{ n: number }>('c.json', (prev) => ({ n: prev!.n + 1 }), { maxAttempts: 1 });
+    expect(calls.find((c) => c.method === 'PUT')!.headers.get('content-language')).toBeNull();
+  });
+
   test('a gzip document is read decompressed and written back plain, keeping its filename and language', async () => {
     const stored = gzipSync(JSON.stringify({ count: 1 }));
     r2Handler = (call) => {

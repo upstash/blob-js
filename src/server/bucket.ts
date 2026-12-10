@@ -879,7 +879,11 @@ export class Bucket {
     const disposition = options.downloadAs === undefined ? undefined : attachmentDisposition(options.downloadAs);
     const answer = (status: number, headers: Record<string, string>, body: ReadableStream<Uint8Array> | string | null = null): Response => {
       const h = new Headers(headers);
-      extra.forEach((v, k) => h.set(k, v));
+      extra.forEach((v, k) => {
+        if (k !== 'set-cookie') h.set(k, v);
+      });
+      // Headers joins Set-Cookie values into one, which browsers cannot split, so each is appended.
+      for (const cookie of extra.getSetCookie()) h.append('set-cookie', cookie);
       return new Response(body, { ...(h.has('content-encoding') ? SEND_AS_IS : {}), status, headers: h });
     };
     const method = request.method.toUpperCase();
@@ -1302,7 +1306,17 @@ export class Bucket {
         etag = res.etag;
         metadata = res.metadata;
         // The document is written back uncompressed, so only the filename and language carry over.
-        kept = { downloadAs: res.downloadAs, language: res.language };
+        // A value another tool stored that put() would refuse is dropped rather than failing every attempt.
+        kept = Object.fromEntries(
+          Object.entries({ downloadAs: res.downloadAs, language: res.language }).filter(([k, v]) => {
+            try {
+              presentationHeaders({ [k]: v });
+              return v !== undefined;
+            } catch {
+              return false;
+            }
+          }),
+        );
       } catch (e) {
         if (!BlobError.is(e) || e.code !== 'not_found') throw e;
       }

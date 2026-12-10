@@ -59,7 +59,8 @@ await bucket.updateJson<Settings>('u/7.json', (prev) => ({ ...(prev ?? {}), them
 
 ```ts
 export async function GET(request: Request) {
-  const user = await auth(request);
+  const user = await auth(request); // your own auth
+  if (!user) return new Response('Unauthorized', { status: 401 });
   return bucket.serve(request, `users/${user.id}/video.mp4`);
 }
 ```
@@ -73,10 +74,11 @@ file was stored with. A missing file is a 404 Response; other storage errors thr
 
 ```ts
 const upload = await bucket.multipart('videos/big.mp4', { contentType: 'video/mp4' });
-await upload.uploadPart(1, chunk1);                            // in this request...
-const later = await bucket.multipart('videos/big.mp4', upload.uploadId); // ...or a later one
-const link = await bucket.signedUploadUrl('videos/big.mp4', { uploadId: upload.uploadId, part: 2 });
-await later.complete(await later.parts());                    // or abort()
+const p1 = await upload.uploadPart(1, chunk1);                 // now...
+const later = await bucket.multipart('videos/big.mp4', upload.uploadId); // ...or in a later job
+const link = await bucket.signedUploadUrl('videos/big.mp4', { uploadId: upload.uploadId, part: 2 }); // client PUTs part 2
+const parts = await later.parts();                             // keep it: a retried complete needs it
+await later.complete(parts);                                   // or abort()
 ```
 
 Every part but the last must be the same size, at least 5 MiB, and the last no larger; storage
