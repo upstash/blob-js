@@ -1,3 +1,4 @@
+import { multipartEtag } from './md5.ts';
 import { BlobError } from '../shared/errors.ts';
 import type { BlobObject, CompletedBlob } from '../shared/types.ts';
 import { cacheControl, formatBytes, overLimit, parseDuration, parseSize, type CacheOption, type Duration, type Size } from '../shared/units.ts';
@@ -473,7 +474,8 @@ function uploadIdOf(value: unknown, name = 'uploadId'): string {
 /** An HTTP date from a request header, or null when there is none or it does not parse. */
 function requestDate(value: string | null): Date | null {
   if (value === null) return null;
-  const ms = Date.parse(value);
+  // HTTP dates are GMT; the asctime form says no zone, which Date.parse would read as local time.
+  const ms = Date.parse(/\b(GMT|UTC|UT)\b|[+-]\d{4}\s*$|Z\s*$/i.test(value) ? value : `${value.trim()} GMT`);
   return Number.isNaN(ms) ? null : new Date(ms);
 }
 
@@ -485,8 +487,17 @@ function ifRangeHolds(ifRange: string, etag: string, uploadedAt: Date): boolean 
   const value = ifRange.trim();
   if (value.startsWith('"')) return value === etag;
   if (/^W\//i.test(value)) return false;
-  const ms = Date.parse(value);
-  return !Number.isNaN(ms) && Math.floor(ms / 1000) === Math.floor(uploadedAt.getTime() / 1000);
+  const date = requestDate(value);
+  return date !== null && Math.floor(date.getTime() / 1000) === Math.floor(uploadedAt.getTime() / 1000);
+}
+
+/** The body of a JSON document as text bytes: reads hand back what was stored, compressed or not. */
+function decoded(download: BlobDownload): ReadableStream<Uint8Array> {
+  const encoding = download.encoding?.trim().toLowerCase();
+  if (!encoding || encoding === 'identity') return download.body;
+  if (encoding === 'gzip' || encoding === 'deflate') return download.body.pipeThrough(new DecompressionStream(encoding) as unknown as TransformStream<Uint8Array, Uint8Array>);
+  void download.body.cancel();
+  throw new BlobError('invalid_input', { message: `${download.path} is stored with Content-Encoding: ${download.encoding}, which updateJson cannot read` });
 }
 
 // Workers otherwise compresses a body sent with a Content-Encoding header, so bytes stored already
@@ -887,7 +898,7 @@ export class Bucket {
     };
     const ifRange = req.get('if-range');
     // A weak etag or a value that is not a validator can never hold, so the range is not worth asking for.
-    const range = ifRange !== null && !/^\s*"/.test(ifRange) && Number.isNaN(Date.parse(ifRange)) ? null : req.get('range');
+    const range = ifRange !== null && !/^\s*"/.test(ifRange) && requestDate(ifRange) === null ? null : req.get('range');
 
     let read: Awaited<ReturnType<Bucket['read']>>;
     try {
@@ -911,7 +922,7 @@ export class Bucket {
     } catch (e) {
       if (!BlobError.is(e)) throw e;
       if (e.code === 'not_found') return answer(404, { 'content-type': 'text/plain; charset=utf-8' }, method === 'HEAD' ? null : 'Not found');
-      if (e.code === 'conflict') return answer(412, {});
+      if (e.code === 'conflict' && (ifMatch !== null || conditions.ifUnmodifiedSince)) return answer(412, {});
       if (e.code === 'range_not_satisfiable') return answer(416, e.size === undefined ? {} : { 'content-range': `bytes */${e.size}` });
       // A request header the SDK cannot send on (a byte past ASCII in If-Match): the client's mistake.
       if (e.code === 'invalid_input') return answer(400, {});
@@ -1164,6 +1175,15 @@ export class Bucket {
             const head = await r2.head(path).catch(() => undefined);
             throw new BlobError('already_exists', { message: `${path} already exists`, hint, etag: head?.etag, size: head?.size });
           }
+          // A retry after an answer that never arrived: the upload is gone because it completed. The
+          // object at the path is this upload's when its etag is the one these parts make.
+          if (BlobError.is(e) && e.code === 'not_found') {
+            const expected = multipartEtag(list);
+            const head = expected === undefined ? undefined : await r2.head(path).catch(() => undefined);
+            if (head && head.etag.replace(/^"|"$/g, '') === expected) {
+              return { ...r2.blobObject(path, head.size, head.etag, head.uploadedAt), contentType: head.contentType };
+            }
+          }
           throw e;
         }
         // Storage answers a completion with the etag alone; the size and type are the object's.
@@ -1272,14 +1292,17 @@ export class Bucket {
       let prev: T | null = null;
       let etag: string | undefined;
       let metadata: Record<string, string> | undefined;
+      let kept: PresentationOptions = {};
       try {
         const res = await this.get(path);
-        const text = await new Response(res.body).text();
+        const text = await new Response(decoded(res)).text();
         // An object that exists but is empty reads as null: there is no JSON document in it either
         // way, so the callback is handed the same "nothing here yet" both times.
         prev = text.length ? (JSON.parse(text) as T) : null;
         etag = res.etag;
         metadata = res.metadata;
+        // The document is written back uncompressed, so only the filename and language carry over.
+        kept = { downloadAs: res.downloadAs, language: res.language };
       } catch (e) {
         if (!BlobError.is(e) || e.code !== 'not_found') throw e;
       }
@@ -1291,6 +1314,7 @@ export class Bucket {
           contentType: 'application/json',
           cache: options.cache,
           metadata: options.metadata ?? metadata,
+          ...kept,
           ...(etag === undefined ? { allowOverwrite: false } : { ifUnchanged: etag }),
         });
       } catch (e) {
