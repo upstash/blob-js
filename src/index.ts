@@ -7,6 +7,7 @@ export type {
   ListPage,
   BlobInfo,
   BlobDownload,
+  GetOptions,
   SignedReadUrlOptions,
   SignedReadUrl,
   SignedUploadUrlOptions,

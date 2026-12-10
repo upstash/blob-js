@@ -6,6 +6,8 @@ const TABLE: Record<BlobErrorCode, number> = {
   not_found: 404,
   already_exists: 409,
   conflict: 409,
+  not_modified: 304,
+  range_not_satisfiable: 416,
   content_type_not_allowed: 400,
   invalid_input: 400,
   too_large: 413,

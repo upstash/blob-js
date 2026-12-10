@@ -187,6 +187,90 @@ describe('read', () => {
   });
 });
 
+describe('get: range and conditions', () => {
+  const TEN = '0123456789';
+  const text = async (d: { body: ReadableStream<Uint8Array> }) => new Response(d.body).text();
+  const failure = (promise: Promise<unknown>) => promise.then(() => undefined, (e: unknown) => e as BlobError);
+
+  test('each range form reads its part and keeps the whole size', async () => {
+    await priv.put(p('range/ten.txt'), TEN, { contentType: 'text/plain' });
+    const cases: Array<[Parameters<typeof priv.get>[1], { offset: number; length: number } | undefined, string]> = [
+      [{ range: { offset: 2, length: 3 } }, { offset: 2, length: 3 }, '234'],
+      [{ range: { offset: 7 } }, { offset: 7, length: 3 }, '789'],
+      [{ range: { suffix: 3 } }, { offset: 7, length: 3 }, '789'],
+      [{ range: { suffix: 20 } }, { offset: 0, length: 10 }, TEN],
+      [{ range: { offset: 5, length: 100 } }, { offset: 5, length: 5 }, '56789'],
+      [{ range: { offset: 9, length: 1 } }, { offset: 9, length: 1 }, '9'],
+      [{ range: 'bytes=0-3' }, { offset: 0, length: 4 }, '0123'],
+      [{ range: 'BYTES=0-3' }, { offset: 0, length: 4 }, '0123'],
+      [{ range: 'bytes=0-1,4-5' }, undefined, TEN],
+      [{ range: 'items=0-1' }, undefined, TEN],
+      [{ range: 'bytes=3-1' }, undefined, TEN],
+      [{ range: null }, undefined, TEN],
+    ];
+    for (const [options, range, body] of cases) {
+      const d = await priv.get(p('range/ten.txt'), options);
+      expect(d.range).toEqual(range);
+      expect(d.size).toBe(10);
+      expect(d.contentType).toBe('text/plain');
+      expect(await text(d)).toBe(body);
+    }
+  });
+
+  test('a range at or past the end, or on an empty object, is range_not_satisfiable with the size', async () => {
+    await priv.put(p('range/ten.txt'), TEN);
+    await priv.put(p('range/empty.txt'), new Uint8Array(0));
+    for (const range of [{ offset: 10 }, { offset: 10, length: 1 }, { offset: 20, length: 5 }, 'bytes=-0']) {
+      expect(await failure(priv.get(p('range/ten.txt'), { range }))).toMatchObject({ code: 'range_not_satisfiable', status: 416, size: 10 });
+    }
+    for (const range of [{ offset: 0 }, { offset: 0, length: 65536 }, { suffix: 5 }]) {
+      expect(await failure(priv.get(p('range/empty.txt'), { range }))).toMatchObject({ code: 'range_not_satisfiable', size: 0 });
+    }
+    expect(await text(await priv.get(p('range/empty.txt'), { range: 'bytes=0-1,4-5' }))).toBe('');
+    await expect(priv.get(p('range/missing.txt'), { range: { offset: 0 } })).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  test('every etag the SDK returns comes back as not_modified, weak, listed or not', async () => {
+    const put = await priv.put(p('range/etag.txt'), TEN);
+    const parts = await priv.put(p('range/parts.txt'), TEN, { multipart: true });
+    const info = await priv.info(p('range/etag.txt'));
+    const listed = (await priv.list({ prefix: p('range/etag.txt') })).blobs[0]!;
+    const got = await priv.get(p('range/etag.txt'));
+    await got.body.cancel();
+    for (const etag of [put.etag, info.etag, listed.etag, got.etag]) expect(etag).toBe(put.etag);
+    for (const ifNoneMatch of [put.etag, `W/${put.etag}`, `"stale", ${put.etag}`, `W/"stale", W/${put.etag}`, '*']) {
+      expect(await failure(priv.get(p('range/etag.txt'), { ifNoneMatch }))).toMatchObject({ code: 'not_modified', status: 304, etag: put.etag });
+    }
+    expect(await failure(priv.get(p('range/parts.txt'), { ifNoneMatch: parts.etag }))).toMatchObject({ code: 'not_modified', etag: parts.etag });
+    expect(await text(await priv.get(p('range/etag.txt'), { ifNoneMatch: '"stale"' }))).toBe(TEN);
+    expect(await text(await priv.get(p('range/parts.txt'), { range: { offset: 4, length: 2 } }))).toBe('45');
+  });
+
+  test('ifModifiedSince, ifMatch and ifUnmodifiedSince, alone and with a range', async () => {
+    const { etag } = await pub.put(p('range/cond.txt'), TEN);
+    const { uploadedAt } = await pub.info(p('range/cond.txt'));
+    const before = new Date(uploadedAt.getTime() - 60_000);
+    const path = p('range/cond.txt');
+
+    expect(await failure(pub.get(path, { ifModifiedSince: uploadedAt }))).toMatchObject({ code: 'not_modified', etag });
+    expect(await text(await pub.get(path, { ifModifiedSince: before }))).toBe(TEN);
+    // If-None-Match decides when both are sent, as a browser sends them.
+    expect(await text(await pub.get(path, { ifNoneMatch: '"stale"', ifModifiedSince: uploadedAt }))).toBe(TEN);
+
+    expect(await text(await pub.get(path, { ifMatch: etag }))).toBe(TEN);
+    expect(await text(await pub.get(path, { ifMatch: `"stale", ${etag}` }))).toBe(TEN);
+    for (const ifMatch of [`W/${etag}`, '"stale"']) expect(await failure(pub.get(path, { ifMatch }))).toMatchObject({ code: 'conflict' });
+    expect(await failure(pub.get(path, { ifUnmodifiedSince: before }))).toMatchObject({ code: 'conflict' });
+
+    expect(await failure(pub.get(path, { range: { offset: 0, length: 4 }, ifNoneMatch: etag }))).toMatchObject({ code: 'not_modified' });
+    expect(await failure(pub.get(path, { range: { offset: 50 }, ifNoneMatch: etag }))).toMatchObject({ code: 'not_modified' });
+    expect(await failure(pub.get(path, { range: { offset: 0, length: 4 }, ifMatch: '"stale"' }))).toMatchObject({ code: 'conflict' });
+    const part = await pub.get(path, { range: { offset: 0, length: 4 }, ifNoneMatch: '"stale"', ifMatch: etag });
+    expect(part.range).toEqual({ offset: 0, length: 4 });
+    expect(await text(part)).toBe('0123');
+  });
+});
+
 describe('large put', () => {
   test('a body over 16MB goes up in parts and leaves no incomplete upload behind', async () => {
     const size = 17_000_000;

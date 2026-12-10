@@ -29,6 +29,11 @@ await bucket.updateJson<Settings>('u/7.json', (prev) => ({ ...(prev ?? {}), them
 
 - `get` and `info` throw `not_found` rather than returning `undefined`; `list` returns keys, sizes,
   etags and urls, without metadata. `cursor` is set only while more remains.
+- `get(path, { range, ifNoneMatch, ifModifiedSince, ifMatch, ifUnmodifiedSince })` reads part of an
+  object or reads it only if it changed. `range` is `{ offset, length }`, `{ offset }`, `{ suffix }`
+  or a request's `Range` header; a partial answer sets `download.range` and keeps `size` the whole
+  object's. A current copy throws `not_modified` (304, with `etag`), a range starting at or past the
+  end throws `range_not_satisfiable` (416, with `size`), and a failed `ifMatch` throws `conflict`.
 - A body over 16 MB goes up as multipart; `{ multipart: '100mb' | true | false }` moves the line.
   `allowOverwrite: false` and `ifUnchanged` are single-PUT only.
 - `updateJson` is a compare-and-set loop (`If-Match`, or `If-None-Match: *` when nothing is there),
