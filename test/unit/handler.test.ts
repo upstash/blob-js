@@ -437,6 +437,22 @@ describe('context', () => {
     expect((await res.json()).code).toBe('unauthorized');
     expect(reached).toBe(false);
   });
+
+  test('a not_modified that escapes a hook is answered as a 500, since a 304 cannot carry the error', async () => {
+    const uploads = uploadHandler({
+      bucket: bucket(),
+      routes: {
+        attachment: {
+          onBeforeUpload: () => {
+            throw new BlobError('not_modified', { etag: '"e"' });
+          },
+        },
+      },
+    });
+    const res = await post(uploads, 'attachment', { phase: 'begin', file: { name: 'a.png', type: 'image/png', size: 10 } });
+    expect(res.status).toBe(500);
+    expect((await res.json()).code).toBe('not_modified');
+  });
 });
 
 describe('direct routes', () => {
