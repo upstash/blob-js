@@ -35,7 +35,9 @@ await bucket.updateJson<Settings>('u/7.json', (prev) => ({ ...(prev ?? {}), them
   object's. A current copy throws `not_modified` (304, with `etag`), a range starting at or past the
   end throws `range_not_satisfiable` (416, with `size`), and a failed `ifMatch` throws `conflict`.
 - A body over 16 MB goes up as multipart; `{ multipart: '100mb' | true | false }` moves the line.
-  `allowOverwrite: false` and `ifUnchanged` are single-PUT only.
+  `allowOverwrite: false`, `ifUnchanged` and `sha256` are single-PUT only.
+- `{ sha256 }` (hex or the 32 bytes) has storage check the body: a mismatch throws
+  `checksum_mismatch` and nothing is stored. The SDK does not hash the body itself.
 - `updateJson` is a compare-and-set loop (`If-Match`, or `If-None-Match: *` when nothing is there),
   retried on conflict with a short jittered pause, up to `maxAttempts` times (default 6).
 - `copy` and `move` take `{ contentType, cache, metadata }`; whatever is not given is carried over

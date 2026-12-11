@@ -13,6 +13,7 @@ const TABLE: Record<BlobErrorCode, number> = {
   too_large: 413,
   empty_body: 400,
   length_required: 411,
+  checksum_mismatch: 400,
   signature_mismatch: 403,
   unauthorized: 401,
   forbidden: 403,

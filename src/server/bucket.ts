@@ -1,9 +1,9 @@
 import { BlobError } from '../shared/errors.ts';
 import type { BlobObject, CompletedBlob } from '../shared/types.ts';
-import { cacheControl, overLimit, parseDuration, parseSize, type CacheOption, type Duration, type Size } from '../shared/units.ts';
-import { limit, peek, readAll, resolveBody, type PutBody } from './body.ts';
+import { cacheControl, formatBytes, overLimit, parseDuration, parseSize, type CacheOption, type Duration, type Size } from '../shared/units.ts';
+import { expectEmpty, limit, peek, readAll, resolveBody, sizedBody, type PutBody } from './body.ts';
 import { blocks, decodeEntities, encodeKey, escapeXml, metaHeaders, presignableKey, tag } from './keys.ts';
-import { partConcurrencyFor, partCount, partSizeFor, wantsMultipart, type MultipartOption } from './multipart.ts';
+import { partConcurrencyFor, partCount, partSizeFor, SINGLE_PUT_MAX, wantsMultipart, type MultipartOption } from './multipart.ts';
 import { backoff, errorFromBody, errorFromResponse, headFromHeaders, MAX_PRESIGN_SECONDS, R2, retryPolicy, sleep, type MultipartUpload, type RetryConfig } from './r2.ts';
 import { conditionHeaders, contentRange, rangeHeader, unsatisfiedSize } from './range.ts';
 import { checkContentType, expandContentTypes } from './sniff.ts';
@@ -43,6 +43,8 @@ export interface PutOptions {
   /**
    * Declared length for a stream whose size is not otherwise known. Without it, `put()` buffers the
    * stream (up to `maxSize`) before uploading so it can determine the required content length.
+   * It must be exact: a stream that ends short of it or runs past it is 'invalid_input' and nothing
+   * is stored. The stream has to end, since `put()` reads to its end to know nothing follows.
    */
   size?: number;
   /** false: If-None-Match: * server-side, so a real 412 rather than a client-side race. */
@@ -50,10 +52,19 @@ export interface PutOptions {
   /** An etag: If-Match, so the write fails with 'conflict' if the object changed. */
   ifUnchanged?: string;
   /**
+   * The SHA-256 the body must have: 64 hex characters or the 32 raw bytes. Storage checks the bytes
+   * it receives against it and refuses the write with 'checksum_mismatch' when they differ, so
+   * nothing is stored and an object already at the path is left as it was. The SDK does not hash
+   * the body itself. Single-PUT only: the body goes up as one PUT whatever its size, up to the ~5 GiB
+   * single-PUT cap.
+   */
+  sha256?: string | ArrayBuffer | Uint8Array;
+  /**
    * Where the multipart path starts. The default is 16 MB: under it a body goes up as one PUT, over
    * it in parts, which is the only way past R2's ~5 GiB single-PUT cap and the only way a failed
    * chunk can be retried. A size moves the line (`'100mb'`), `true` always parts, `false` never
-   * does. `allowOverwrite: false` and `ifUnchanged` are single-PUT only, so they turn it off.
+   * does. `allowOverwrite: false`, `ifUnchanged` and `sha256` are single-PUT only, so they turn it
+   * off, and `true` together with any of them is 'invalid_input'.
    */
   multipart?: MultipartOption;
 }
@@ -221,6 +232,24 @@ function safeContentType(type: string): string {
   return type;
 }
 
+/** The digest as storage checks it on a PUT: the 32 bytes, base64. */
+function checksumHeader(sha256: unknown): string {
+  let bytes: Uint8Array | undefined;
+  if (typeof sha256 === 'string') {
+    if (/^[0-9a-f]{64}$/i.test(sha256)) bytes = Uint8Array.from(sha256.match(/../g)!, (h) => parseInt(h, 16));
+  } else {
+    // By tag rather than instanceof, so a digest made in another realm (a vm sandbox, a test
+    // environment) is still recognised.
+    const kind = Object.prototype.toString.call(sha256);
+    if (kind === '[object ArrayBuffer]') bytes = new Uint8Array(sha256 as ArrayBuffer);
+    else if (kind === '[object Uint8Array]') bytes = sha256 as Uint8Array;
+  }
+  if (bytes?.byteLength !== 32) throw new BlobError('invalid_input', { message: 'sha256: expected 64 hex characters or 32 bytes' });
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary);
+}
+
 // What a read link is signed for when the caller does not say.
 const DEFAULT_READ_SECONDS = 300;
 
@@ -296,6 +325,12 @@ export class Bucket {
     encodeKey(path);
     const allowed = options.contentTypes === undefined ? undefined : expandContentTypes(options.contentTypes);
     const maxSize = options.maxSize === undefined ? undefined : parseSize(options.maxSize, 'maxSize');
+    const checksum = options.sha256 === undefined ? undefined : checksumHeader(options.sha256);
+    // A precondition and a whole-object checksum hold for one PUT; parts would each need their own.
+    const singlePutOnly = options.allowOverwrite === false || options.ifUnchanged !== undefined || checksum !== undefined;
+    if (options.multipart === true && singlePutOnly) {
+      throw new BlobError('invalid_input', { message: 'multipart: allowOverwrite: false, ifUnchanged and sha256 are single-PUT only' });
+    }
 
     const resolved = resolveBody(body);
     let { stream, size } = resolved;
@@ -312,6 +347,13 @@ export class Bucket {
       stream = new Blob([bytes as BlobPart]).stream() as ReadableStream<Uint8Array>;
     }
 
+    if (singlePutOnly && size > SINGLE_PUT_MAX) {
+      throw new BlobError('too_large', {
+        message: `${formatBytes(size)} is over the ${formatBytes(SINGLE_PUT_MAX)} a single PUT can carry`,
+        hint: 'allowOverwrite: false, ifUnchanged and sha256 are single-PUT only',
+      });
+    }
+
     if (allowed) {
       const peeked = await peek(stream);
       checkContentType(contentType, peeked.head, allowed);
@@ -319,8 +361,8 @@ export class Bucket {
     }
 
     if (maxSize !== undefined) stream = limit(stream, maxSize);
-    // A zero-length body goes out as bytes, so the peeked stream has to be released rather than left open.
-    if (size === 0) await stream.cancel();
+    // A zero-length body goes out as bytes, so the stream is read to its end here rather than left open.
+    if (size === 0) await expectEmpty(stream);
 
     // Resolved before the header is written: visibility decides public vs private on it, and the
     // credentials that carry it are not peekable until they have been fetched once.
@@ -331,25 +373,23 @@ export class Bucket {
       ...metaHeaders(options.metadata),
     };
 
-    const conditional = options.allowOverwrite === false || options.ifUnchanged !== undefined;
-    if (options.multipart === true && conditional) {
-      throw new BlobError('invalid_input', { message: 'multipart: allowOverwrite: false and ifUnchanged are single-PUT only' });
-    }
-    // Asked before the conditional check, not after: a body over the single-PUT cap is a refusal
-    // worth naming whatever else is set, and a conditional write cannot rescue it either.
-    // A zero-byte multipart upload is not a thing, and its stream has already been released.
-    if (size > 0 && wantsMultipart(options.multipart, size) && !conditional) {
+    // A zero-byte multipart upload is not a thing, and its stream has already been read.
+    if (size > 0 && wantsMultipart(options.multipart, size) && !singlePutOnly) {
       return this.putMultipart(path, stream, size, objectHeaders, contentType);
     }
 
     const headers: Record<string, string> = { ...objectHeaders, 'content-length': String(size) };
     if (options.allowOverwrite === false) headers['if-none-match'] = '*';
     if (options.ifUnchanged !== undefined) headers['if-match'] = options.ifUnchanged;
+    if (checksum !== undefined) headers['x-amz-checksum-sha256'] = checksum;
 
+    const sent = size === 0 ? undefined : sizedBody(stream, size);
     let res: Response;
     try {
-      res = await this.r2.fetch({ method: 'PUT', path, headers, body: size === 0 ? new Uint8Array() : stream });
+      res = await this.r2.fetch({ method: 'PUT', path, headers, body: sent?.stream ?? new Uint8Array() });
     } catch (e) {
+      const failure = sent?.failure();
+      if (BlobError.is(failure)) throw failure;
       if (BlobError.is(e)) throw e;
       if (e && typeof e === 'object' && BlobError.is((e as { cause?: unknown }).cause)) throw (e as { cause: BlobError }).cause;
       throw e;
@@ -362,7 +402,15 @@ export class Bucket {
       }
       throw new BlobError('conflict');
     }
-    if (!res.ok) throw await errorFromResponse(res);
+    if (!res.ok) {
+      // A runtime that sent what the body held instead of what was declared gets a refusal back.
+      const failure = sent?.failure();
+      if (BlobError.is(failure)) {
+        await res.body?.cancel();
+        throw failure;
+      }
+      throw await errorFromResponse(res);
+    }
     await res.body?.cancel();
     return { ...this.r2.blobObject(path, size, res.headers.get('etag') ?? '', new Date()), contentType };
   }
