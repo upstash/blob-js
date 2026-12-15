@@ -97,7 +97,7 @@ export async function readAll(stream: ReadableStream<Uint8Array>, maxSize: numbe
     if (done) break;
     got += value.byteLength;
     if (got > maxSize) {
-      await reader.cancel();
+      void reader.cancel().catch(() => {});
       throw new BlobError('too_large', { message: `body exceeds maxSize (${maxSize} bytes)` });
     }
     chunks.push(value);
@@ -143,7 +143,8 @@ export function sizedBody(source: ReadableStream<Uint8Array>, size: number): Siz
   };
   const tooLong = async (): Promise<never> => {
     const error = new BlobError('invalid_input', { message: `body is longer than the declared ${size} bytes` });
-    await reader.cancel(error).catch(() => {});
+    // A tee branch can wait for its sibling forever. Report the error without waiting for cleanup.
+    void reader.cancel(error).catch(() => {});
     return fail(error);
   };
   let stream = new ReadableStream<Uint8Array>({
@@ -235,7 +236,7 @@ export async function expectEmpty(stream: ReadableStream<Uint8Array>): Promise<v
     const { done, value } = await reader.read();
     if (done) return;
     if (value.byteLength) {
-      await reader.cancel().catch(() => {});
+      void reader.cancel().catch(() => {});
       throw new BlobError('invalid_input', { message: 'body is longer than the declared 0 bytes' });
     }
   }

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { gzipSync } from 'node:zlib';
-import { Bucket, BlobError } from '../../src/index.ts';
+import { brotliCompressSync, gzipSync } from 'node:zlib';
+import { Bucket } from '../../src/index.ts';
 import { resetCredentialCaches } from '../../src/server/credentials.ts';
 import { md5, multipartEtag } from '../../src/server/md5.ts';
 import { encodeToken } from '../../src/server/token.ts';
@@ -15,6 +15,7 @@ interface Call {
   url: URL;
   headers: Headers;
   body: unknown;
+  decompress?: boolean;
 }
 
 const realFetch = globalThis.fetch;
@@ -30,7 +31,7 @@ beforeAll(() => {
     if (url.startsWith(ENDPOINT)) {
       let body: unknown = init.body;
       if (body instanceof ReadableStream) body = new Uint8Array(await new Response(body).arrayBuffer());
-      const call: Call = { method: (init.method ?? 'GET').toUpperCase(), url: new URL(url), headers: new Headers(init.headers), body };
+      const call: Call = { method: (init.method ?? 'GET').toUpperCase(), url: new URL(url), headers: new Headers(init.headers), body, decompress: (init as { decompress?: boolean }).decompress };
       calls.push(call);
       return r2Handler(call);
     }
@@ -38,6 +39,7 @@ beforeAll(() => {
   }) as typeof fetch;
 });
 afterAll(() => {
+  resetCredentialCaches();
   globalThis.fetch = realFetch;
 });
 beforeEach(() => {
@@ -74,21 +76,59 @@ describe('complete() after its answer was lost', () => {
   const finished = multipartEtag(parts.map((p) => ({ n: p.partNumber, etag: p.etag })))!;
   const NO_UPLOAD = '<Error><Code>NoSuchUpload</Code><Message>The specified multipart upload does not exist.</Message></Error>';
 
-  test('answers the object these parts made', async () => {
-    r2Handler = (call) =>
-      call.method === 'POST'
-        ? new Response(NO_UPLOAD, { status: 404 })
-        : new Response(null, { headers: { etag: `"${finished}"`, 'content-length': '12', 'content-type': 'video/mp4', 'last-modified': LAST_MODIFIED } });
-    const blob = await (await bucket().multipart('v.mp4', 'up-1')).complete(parts);
-    expect(blob).toMatchObject({ path: 'v.mp4', size: 12, etag: `"${finished}"`, contentType: 'video/mp4' });
+  const markerHeader = 'x-amz-meta-upstash-multipart';
+  const created = '<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>';
+  const stored = (marker: string, etag = finished) => new Response(null, {
+    headers: { etag: `"${etag}"`, [markerHeader]: marker, 'x-amz-meta-owner': 'u7', 'content-length': '12', 'content-type': 'video/mp4', 'last-modified': LAST_MODIFIED },
   });
 
-  test('still not_found when the object at the path is another one, or there is none', async () => {
-    r2Handler = (call) =>
-      call.method === 'POST' ? new Response(NO_UPLOAD, { status: 404 }) : new Response(null, { headers: { etag: '"0123456789abcdef0123456789abcdef-2"', 'content-length': '12', 'last-modified': LAST_MODIFIED } });
-    expect(((await (await bucket().multipart('v.mp4', 'up-1')).complete(parts).catch((e) => e)) as BlobError).code).toBe('not_found');
-    r2Handler = (call) => new Response(call.method === 'POST' ? NO_UPLOAD : null, { status: 404 });
-    expect(((await (await bucket().multipart('v.mp4', 'up-1')).complete(parts).catch((e) => e)) as BlobError).code).toBe('not_found');
+  test('a retry in another request needs the same upload and the same bytes', async () => {
+    let marker = '';
+    r2Handler = (call) => {
+      if (call.url.searchParams.has('uploads')) {
+        marker = call.headers.get(markerHeader)!;
+        return new Response(created);
+      }
+      if (call.method === 'POST') return new Response(NO_UPLOAD, { status: 404 });
+      return stored(marker);
+    };
+    const first = await bucket().multipart('v.mp4', { metadata: { owner: 'u7' } });
+    const resumed = await bucket().multipart(first.path, first.uploadId);
+    const success = r2Handler;
+    r2Handler = (call) => call.method === 'HEAD' ? new Response(null, { status: 429 }) : success(call);
+    const noRetry = await new Bucket({ token: TOKEN, retry: false }).multipart(first.path, first.uploadId);
+    await expect(noRetry.complete(parts)).rejects.toMatchObject({ code: 'rate_limited' });
+    r2Handler = success;
+    const blob = await resumed.complete(parts, { allowOverwrite: false });
+    expect(blob).toMatchObject({ path: 'v.mp4', size: 12, etag: `"${finished}"`, contentType: 'video/mp4' });
+    expect((await bucket().info(first.path)).metadata).toEqual({ owner: 'u7' });
+    expect((await bucket().get(first.path)).metadata).toEqual({ owner: 'u7' });
+    await expect(resumed.complete(parts.slice(0, 1))).rejects.toMatchObject({ code: 'not_found' });
+    const bare = await bucket().multipart(first.path, 'up-1');
+    await expect(bare.complete(parts)).rejects.toMatchObject({ code: 'not_found' });
+    // Another upload with the same parts, after this one was aborted or failed its precondition.
+    marker = 'mp1-' + '0'.repeat(32);
+    await expect(resumed.complete(parts, { allowOverwrite: false })).rejects.toMatchObject({ code: 'not_found' });
+    await expect(resumed.complete(parts)).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  test('an overwrite between complete and HEAD never mixes two object records', async () => {
+    let marker = '';
+    let etag = 'other-2';
+    r2Handler = (call) => {
+      if (call.url.searchParams.has('uploads')) {
+        marker = call.headers.get(markerHeader)!;
+        return new Response(created);
+      }
+      if (call.method === 'POST') return new Response(`<CompleteMultipartUploadResult><ETag>"${finished}"</ETag></CompleteMultipartUploadResult>`);
+      return stored(marker, etag);
+    };
+    const upload = await bucket().multipart('v.mp4');
+    await expect(upload.complete(parts)).rejects.toMatchObject({ code: 'conflict' });
+    etag = finished;
+    expect((await upload.complete(parts)).etag).toBe(`"${finished}"`);
+    marker = 'another-upload';
+    await expect(upload.complete(parts)).rejects.toMatchObject({ code: 'conflict' });
   });
 });
 
@@ -103,7 +143,55 @@ describe('serve', () => {
     expect(res.status).toBe(304);
   });
 
-  test('a file that kept changing while read is an error, not a 412, when the request had no precondition', async () => {
+  test('a range unsatisfiable before a replacement can match the new file', async () => {
+    let first = true;
+    r2Handler = (call) => {
+      if (first) {
+        first = false;
+        return new Response(null, { status: 416, headers: { 'content-range': 'bytes */4' } });
+      }
+      const headers = { etag: '"larger"', 'content-length': '10' };
+      if (!call.headers.has('range')) return new Response('0123456789', { headers });
+      return new Response('56789', { status: 206, headers: { ...headers, 'content-length': '5', 'content-range': 'bytes 5-9/10' } });
+    };
+    const response = await bucket().serve(new Request('https://app.test/f', { headers: { range: 'bytes=5-', 'if-range': '"larger"' } }), 'f');
+    expect([response.status, await response.text()]).toEqual([206, '56789']);
+  });
+
+  test('transport retries and abort finish before a fetch wrapper reads its tee branches', async () => {
+    const siblings: ReadableStream[] = [];
+    const pending = (status: number) => {
+      const [body, sibling] = new ReadableStream<Uint8Array>().tee();
+      siblings.push(sibling);
+      return new Response(body, { status });
+    };
+    let raw = 0;
+    let parts = 0;
+    r2Handler = (call) => {
+      if (call.method === 'DELETE') return pending(404);
+      if (call.method === 'PUT') return parts++ === 0 ? pending(503) : new Response(null, { headers: { etag: '"p1"' } });
+      if (call.url.searchParams.has('response-content-encoding')) {
+        return raw++ === 0 ? pending(503) : new Response('gz', { headers: { etag: '"v1"', 'content-length': '2' } });
+      }
+      return new Response(null, { headers: { etag: '"v1"', 'content-length': '2', 'content-encoding': 'gzip' } });
+    };
+    const client = new Bucket({ token: TOKEN, retry: { backoff: () => 0 } });
+    const exercise = async () => {
+      const file = await client.get('f');
+      expect(await new Response(file.body).text()).toBe('gz');
+      const upload = await client.multipart('g', 'up-1');
+      await upload.uploadPart(1, 'a');
+      await upload.abort();
+      return siblings.length;
+    };
+    try {
+      expect(await Promise.race([exercise(), Bun.sleep(2000)])).toBe(3);
+    } finally {
+      for (const sibling of siblings) await sibling.cancel();
+    }
+  });
+
+  test('an internal retry exhausted by overwrites is not a failed client precondition', async () => {
     let version = 1;
     r2Handler = (call) => {
       const etag = `"v${version}"`;
@@ -111,8 +199,9 @@ describe('serve', () => {
       version++;
       return new Response(null, { headers: { etag, 'content-length': '2', 'content-encoding': 'br' } });
     };
-    const e = (await bucket().serve(new Request('https://app.test/f'), 'f').catch((err) => err)) as BlobError;
-    expect(BlobError.is(e) && e.code).toBe('conflict');
+    for (const headers of [new Headers(), new Headers({ 'if-match': '*' })]) {
+      await expect(bucket().serve(new Request('https://app.test/f', { headers }), 'f')).rejects.toMatchObject({ code: 'conflict' });
+    }
   });
 });
 
@@ -140,20 +229,25 @@ describe('updateJson', () => {
     expect(calls.find((c) => c.method === 'PUT')!.headers.get('content-language')).toBeNull();
   });
 
-  test('a gzip document is read decompressed and written back plain, keeping its filename and language', async () => {
-    const stored = gzipSync(JSON.stringify({ count: 1 }));
-    r2Handler = (call) => {
-      if (call.method === 'PUT') return new Response('', { headers: { etag: '"v2"' } });
-      const raw = call.url.searchParams.has('response-content-encoding');
-      return new Response(raw ? stored : null, {
-        headers: { etag: '"v1"', 'content-length': String(stored.length), 'content-encoding': 'gzip', 'content-disposition': 'attachment; filename="c.json"', 'content-language': 'en', 'last-modified': LAST_MODIFIED },
-      });
-    };
-    await bucket().updateJson<{ count: number }>('c.json', (prev) => ({ count: prev!.count + 1 }), { maxAttempts: 1 });
-    const put = calls.find((c) => c.method === 'PUT')!;
-    expect(new TextDecoder().decode(put.body as Uint8Array)).toBe('{"count":2}');
-    expect(put.headers.get('content-encoding')).toBeNull();
-    expect(put.headers.get('content-disposition')).toContain('c.json');
-    expect(put.headers.get('content-language')).toBe('en');
-  });
+  for (const encoding of ['gzip', 'br']) {
+    test(`a ${encoding} document is decoded by fetch and written back plain, keeping its filename and language`, async () => {
+      const json = JSON.stringify({ count: 1 });
+      const stored = encoding === 'br' ? brotliCompressSync(json) : gzipSync(json);
+      r2Handler = (call) => {
+        if (call.method === 'PUT') return new Response('', { headers: { etag: '"v2"' } });
+        const raw = call.decompress === false || call.url.searchParams.has('response-content-encoding');
+        return new Response(raw ? stored : json, {
+          headers: { etag: '"v1"', 'content-length': String(stored.length), 'content-encoding': encoding, 'content-disposition': 'attachment; filename="c.json"', 'content-language': 'en', 'last-modified': LAST_MODIFIED },
+        });
+      };
+      await bucket().updateJson<{ count: number }>('c.json', (prev) => ({ count: prev!.count + 1 }), { maxAttempts: 1 });
+      expect(calls.map((c) => c.method)).toEqual(['GET', 'PUT']);
+      const put = calls[1]!;
+      expect(new TextDecoder().decode(put.body as Uint8Array)).toBe('{"count":2}');
+      expect(put.headers.get('if-match')).toBe('"v1"');
+      expect(put.headers.get('content-encoding')).toBeNull();
+      expect(put.headers.get('content-disposition')).toContain('c.json');
+      expect(put.headers.get('content-language')).toBe('en');
+    });
+  }
 });

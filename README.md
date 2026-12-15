@@ -83,7 +83,10 @@ await later.complete(parts);                                   // or abort()
 
 Every part but the last must be the same size, at least 5 MiB, and the last no larger; storage
 refuses anything else at `complete()` with `invalid_input`, and the upload survives to be fixed.
-`put()` does all of this for one body in one call.
+If the answer to `complete()` is lost, retry with the original `upload.uploadId` and parts list.
+Keep that opaque ID rather than substituting one from `listMultipartUploads()`: a listing can resume
+an open upload, but cannot identify a completed one. `multipart()` reserves the `upstash-multipart`
+metadata key for this check. `put()` does all of this for one body in one call.
 
 ### Signed URLs
 

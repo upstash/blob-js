@@ -133,6 +133,8 @@ describe('multipart step by step', () => {
     const blob = await resumed.complete(landed);
     expect(blob).toMatchObject({ path, size: 10 * MiB + 1234, contentType: 'video/mp4' });
     expect(blob.etag).toMatch(/-3"$/);
+    const retry = await priv.multipart(path, started.uploadId);
+    expect(await retry.complete(landed)).toEqual(blob);
     expect(await priv.info(path)).toMatchObject({ downloadAs: 'video.mp4', metadata: { owner: 'u7' } });
     const back = new Uint8Array(await new Response((await priv.get(path)).body).arrayBuffer());
     expect(back.subarray(0, 5 * MiB)).toEqual(one);

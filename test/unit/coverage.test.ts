@@ -46,6 +46,7 @@ beforeAll(() => {
   globalThis.fetch = mockFetch;
 });
 afterAll(() => {
+  resetCredentialCaches();
   globalThis.fetch = realFetch;
 });
 beforeEach(() => {
@@ -201,6 +202,26 @@ describe('info and get read back how the object was stored', () => {
     expect(await new Response(d.body).text()).toBe('gz!');
   });
 
+  test('a second read of identical bytes keeps the metadata that passed the conditions', async () => {
+    let sibling: ReadableStream | undefined;
+    r2Handler = (call) => {
+      const headers = { etag: '"same"', 'content-length': '2' };
+      if (call.url.searchParams.has('response-content-encoding')) {
+        return new Response('gz', { headers: { ...headers, 'content-type': 'text/plain', 'last-modified': 'Thu, 10 Dec 2026 10:00:00 GMT' } });
+      }
+      const [body, other] = new ReadableStream<Uint8Array>().tee();
+      sibling = other;
+      return new Response(body, { headers: { ...headers, 'content-type': 'text/css', 'content-encoding': 'gzip', 'last-modified': LAST_MODIFIED } });
+    };
+    try {
+      const read = bucket().get('a', { ifUnmodifiedSince: new Date(LAST_MODIFIED) });
+      const file = await Promise.race([read, Bun.sleep(1000)]);
+      expect(file).toMatchObject({ contentType: 'text/css', encoding: 'gzip', uploadedAt: new Date(LAST_MODIFIED) });
+    } finally {
+      await sibling?.cancel();
+    }
+  });
+
   test('an object overwritten between the two reads is read again from the top', async () => {
     let version = 1;
     r2Handler = (call) => {
@@ -262,6 +283,7 @@ describe('signedUploadUrl', () => {
     for (const extra of [{ contentType: 'text/plain' }, { cache: '1m' }, { metadata: { a: 'b' } }, { allowOverwrite: false }, { downloadAs: 'x' }, { encoding: 'gzip' }, { language: 'en' }]) {
       expect(await failure(bucket().signedUploadUrl('big.bin', { uploadId: 'up-1', part: 1, ...extra }))).toMatchObject({ code: 'invalid_input' });
     }
+    expect(await failure(bucket().signedUploadUrl('big.bin', { uploadId: 'up-1', part: 1, allowOverwrite: false }))).toMatchObject({ hint: 'pass allowOverwrite to complete()' });
     for (const half of [{ part: 1 }, { uploadId: 'up-1' }, { uploadId: 'up-1', part: 0 }, { uploadId: 'up-1', part: 10_001 }, { uploadId: 'up-1', part: 1.5 }, { uploadId: '', part: 1 }]) {
       expect(await failure(bucket().signedUploadUrl('big.bin', half))).toMatchObject({ code: 'invalid_input' });
     }
@@ -275,6 +297,15 @@ describe('signedUploadUrl', () => {
 });
 
 describe('copy', () => {
+  test('a source replaced after HEAD cannot be moved with stale compression headers', async () => {
+    r2Handler = (call) => {
+      if (call.method === 'HEAD') return new Response(null, { headers: { etag: '"gzip"', 'content-length': '4', 'content-encoding': 'gzip' } });
+      return call.headers.get('x-amz-copy-source-if-match') === '"gzip"' ? new Response(null, { status: 412 }) : new Response('<CopyObjectResult/>');
+    };
+    await expect(bucket().move('a', 'b', { language: 'en' })).rejects.toMatchObject({ code: 'conflict' });
+    expect(calls.map((c) => c.method)).toEqual(['HEAD', 'PUT']);
+  });
+
   test('downloadAs alone switches to REPLACE; what the source was stored with is carried over', async () => {
     r2Handler = (call) => {
       if (call.method === 'HEAD') {
@@ -316,8 +347,9 @@ describe('multipart(path)', () => {
     script();
     const upload = await bucket().multipart('v.mp4', { contentType: 'video/mp4', cache: 'immutable', metadata: { owner: 'u7' }, downloadAs: 'v.mp4', encoding: 'identity', language: 'en' });
     expect(upload.path).toBe('v.mp4');
-    expect(upload.uploadId).toBe('up-1');
     const h = calls[0]!.headers;
+    expect(h.get('x-amz-meta-upstash-multipart')).toBeTruthy();
+    expect(upload.uploadId).toBe(`${h.get('x-amz-meta-upstash-multipart')}.up-1`);
     expect(calls[0]!.method).toBe('POST');
     expect([h.get('content-type'), h.get('cache-control'), h.get('x-amz-meta-owner'), h.get('content-language'), h.get('content-encoding')]).toEqual([
       'video/mp4',
@@ -327,6 +359,33 @@ describe('multipart(path)', () => {
       'identity',
     ]);
     expect(h.get('content-disposition')).toContain('filename="v.mp4"');
+  });
+
+  test('the saved handle id works for parts, signed links and both abort methods', async () => {
+    script();
+    const started = await bucket().multipart('v.mp4');
+    const upload = await bucket().multipart('v.mp4', started.uploadId);
+    expect(calls.length).toBe(1);
+    await upload.uploadPart(1, 'a');
+    await upload.parts();
+    await bucket().signedUploadUrl(upload.path, { uploadId: upload.uploadId, part: 2 });
+    expect(presigns[0]?.uploadId).toBe('up-1');
+    await upload.abort();
+    await bucket().abortMultipartUpload(upload);
+    expect(calls.slice(1).map((c) => c.url.searchParams.get('uploadId'))).toEqual(['up-1', 'up-1', 'up-1', 'up-1']);
+    expect(await failure(bucket().multipart('v.mp4', { metadata: { 'upstash-multipart': 'mine' } }))).toMatchObject({ code: 'invalid_input' });
+  });
+
+  test('an overlong tee branch rejects without waiting for its sibling to finish', async () => {
+    const upload = await bucket().multipart('v.mp4', 'up-1');
+    for (const size of [0, 1]) {
+      const [body, sibling] = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array(2)); } }).tee();
+      try {
+        expect(await Promise.race([failure(upload.uploadPart(1, body, { size })), Bun.sleep(1000)])).toMatchObject({ code: 'invalid_input' });
+      } finally {
+        await sibling.cancel();
+      }
+    }
   });
 
   test('an uploadId resumes it without a request, and a bad one is refused', async () => {
@@ -392,7 +451,7 @@ describe('multipart(path)', () => {
 
   test('complete() refuses a list it cannot send', async () => {
     const upload = await bucket().multipart('v.mp4', 'up-1');
-    for (const parts of [[], [{ partNumber: 1, etag: '' }], [{ partNumber: 1, etag: '"a"' }, { partNumber: 1, etag: '"b"' }], [{ partNumber: 0, etag: '"a"' }], 'x' as never]) {
+    for (const parts of [[], new Array(2), [{ partNumber: 1, etag: '' }], [{ partNumber: 1, etag: '"a"' }, { partNumber: 1, etag: '"b"' }], [{ partNumber: 0, etag: '"a"' }], 'x' as never]) {
       expect(await failure(upload.complete(parts))).toMatchObject({ code: 'invalid_input' });
     }
     expect(calls).toEqual([]);
@@ -476,8 +535,11 @@ describe('serve', () => {
     await bucket().serve(req({ 'if-match': '"v1"', 'if-unmodified-since': LAST_MODIFIED, 'if-none-match': '"x"', 'if-modified-since': LAST_MODIFIED }), 'v.mp4');
     expect([calls[0]!.headers.has('if-unmodified-since'), calls[0]!.headers.has('if-modified-since')]).toEqual([false, false]);
     calls = [];
-    await bucket().serve(req({ 'if-modified-since': 'yesterday-ish' }), 'v.mp4');
-    expect(calls[0]!.headers.has('if-modified-since')).toBe(false);
+    for (const invalid of ['yesterday-ish', '2099', '2099-12-01', 'Wed, 31 Feb 2099 10:00:00 GMT', 'Bog, 24 Dec 2099 10:00:00 GMT']) {
+      await bucket().serve(req({ 'if-modified-since': invalid, 'if-unmodified-since': invalid }), 'v.mp4');
+      expect(calls.at(-1)!.headers.has('if-modified-since')).toBe(false);
+      expect(calls.at(-1)!.headers.has('if-unmodified-since')).toBe(false);
+    }
   });
 
   test('If-Range: the part for the version the client has, the whole file for any other', async () => {
@@ -508,6 +570,17 @@ describe('serve', () => {
     const post = await bucket().serve(req({}, 'POST'), 'v.mp4');
     expect([post.status, post.headers.get('allow')]).toEqual([405, 'GET, HEAD']);
     expect(calls.length).toBe(1);
+  });
+
+  test('HEAD ignores Range and If-Range, keeps preconditions and never downloads even an encoded object', async () => {
+    storeOne({ 'content-encoding': 'gzip' });
+    const head = await bucket().serve(req({ range: 'bytes=0-1', 'if-range': '"v1"' }, 'HEAD'), 'v.mp4');
+    expect([head.status, head.headers.get('content-length'), head.headers.get('content-encoding'), head.headers.get('content-range'), head.body]).toEqual([200, '10', 'gzip', null, null]);
+    expect((await bucket().serve(req({ range: 'bytes=50-' }, 'HEAD'), 'v.mp4')).status).toBe(200);
+    expect((await bucket().serve(req({ 'if-none-match': '"v1"' }, 'HEAD'), 'v.mp4')).status).toBe(304);
+    expect((await bucket().serve(req({ 'if-match': '"old"' }, 'HEAD'), 'v.mp4')).status).toBe(412);
+    expect(calls.map((c) => c.method)).toEqual(['HEAD', 'HEAD', 'HEAD', 'HEAD']);
+    expect(calls.some((c) => c.headers.has('range'))).toBe(false);
   });
 
   test('a missing file is a 404 Response; another storage error throws', async () => {

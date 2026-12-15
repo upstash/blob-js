@@ -7,12 +7,19 @@ import { blocks, decodeEntities, encodeKey, escapeXml, presignableKey, tag } fro
 import { signHeaders } from './sigv4.ts';
 import { AGENT_URL, DOMAIN_SUFFIX } from './token.ts';
 
+// Cancelling a tee branch waits for its sibling, which a fetch wrapper may not read until we return.
+export function discard(body: ReadableStream | null): void {
+  void body?.cancel().catch(() => {});
+}
+
 export interface R2RequestInit {
   method: string;
   path?: string;
   query?: Record<string, string>;
   headers?: Record<string, string>;
   body?: BodyInit | null;
+  /** Keep the stored bytes on runtimes that support disabling decompression. */
+  rawBody?: boolean;
   signal?: AbortSignal;
 }
 
@@ -191,7 +198,7 @@ export class R2 {
         return new Response(text, { status: res.status, statusText: res.statusText, headers: { 'content-type': res.headers.get('content-type') ?? 'application/xml' } });
       }
       if (attempt < attempts && (res.status === 429 || res.status >= 500) && !init.signal?.aborted) {
-        await res.body?.cancel();
+        discard(res.body);
         await sleep(this.wait(attempt, res.headers.get('retry-after')), init.signal);
         if (init.signal?.aborted) throw init.signal.reason;
         continue;
@@ -215,7 +222,7 @@ export class R2 {
     if (body instanceof ReadableStream) extra.duplex = 'half';
     // Bun's own switch, ignored elsewhere: a body stored encoded is read again as stored (see get),
     // and without it Bun logs a decompression error for the first answer it is cancelled on.
-    if (init.method.toUpperCase() === 'GET') extra.decompress = false;
+    if (init.rawBody && init.method.toUpperCase() === 'GET') extra.decompress = false;
     return [await fetch(url, { method: init.method, headers, body, signal: init.signal, ...extra }), c];
   }
 
@@ -253,7 +260,7 @@ export class R2 {
       }
       // Signing has no side effect, so every 429 and 5xx is safe to ask again.
       if (attempt < this.attempts() && (res.status === 429 || res.status >= 500)) {
-        await res.body?.cancel();
+        discard(res.body);
         await sleep(this.wait(attempt, res.headers.get('retry-after')));
         continue;
       }
@@ -273,7 +280,7 @@ export class R2 {
 
   async head(path: string): Promise<BlobHead | undefined> {
     const res = await this.fetch({ method: 'HEAD', path });
-    await res.body?.cancel();
+    discard(res.body);
     if (res.status === 404) return undefined;
     if (!res.ok) throw await errorFromResponse(res);
     return headFromHeaders(res.headers);
@@ -361,7 +368,7 @@ export class R2 {
 
   async abortMultipart(path: string, uploadId: string): Promise<void> {
     const res = await this.fetch({ method: 'DELETE', path, query: { uploadId } });
-    await res.body?.cancel();
+    discard(res.body);
     if (!res.ok && res.status !== 404) throw await errorFromResponse(res);
   }
 }

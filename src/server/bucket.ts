@@ -5,7 +5,7 @@ import { cacheControl, formatBytes, overLimit, parseDuration, parseSize, type Ca
 import { expectEmpty, limit, partBody, peek, readAll, resolveBody, sizedBody, unwrapBodyError, type PutBody } from './body.ts';
 import { blocks, decodeEntities, encodeKey, escapeXml, metaHeaders, presignableKey, tag } from './keys.ts';
 import { partConcurrencyFor, partCount, partSizeFor, SINGLE_PUT_MAX, wantsMultipart, type MultipartOption } from './multipart.ts';
-import { backoff, errorFromBody, errorFromResponse, headFromHeaders, MAX_PRESIGN_SECONDS, R2, retryPolicy, sleep, type BlobHead, type MultipartUpload, type RetryConfig } from './r2.ts';
+import { backoff, discard, errorFromBody, errorFromResponse, headFromHeaders, MAX_PRESIGN_SECONDS, R2, retryPolicy, sleep, type BlobHead, type MultipartUpload, type RetryConfig } from './r2.ts';
 import { conditionHeaders, contentRange, rangeHeader, unsatisfiedSize } from './range.ts';
 import { checkContentType, expandContentTypes } from './sniff.ts';
 import { decodeToken } from './token.ts';
@@ -301,6 +301,7 @@ export interface CompleteMultipartOptions {
  */
 export interface MultipartHandle {
   readonly path: string;
+  /** Opaque. Keep this value to resume or retry a completion, including across requests. */
   readonly uploadId: string;
   /**
    * Uploads part `partNumber` (1 to 10000). Every part but the last must be the same size, at least
@@ -310,7 +311,10 @@ export interface MultipartHandle {
   uploadPart(partNumber: number, body: PutBody, options?: UploadPartOptions): Promise<UploadedPart>;
   /** The parts that have landed so far, in order, with their sizes. Throws 'not_found' once the upload is gone. */
   parts(): Promise<Array<UploadedPart & { size: number }>>;
-  /** Joins the parts into the object, in part-number order. Throws 'not_found' if the upload is gone. */
+  /**
+   * Joins the parts in part-number order. Retry with the original handle's uploadId and parts
+   * after a lost response. An unrelated object with identical bytes is not a successful retry.
+   */
   complete(parts: readonly UploadedPart[], options?: CompleteMultipartOptions): Promise<CompletedBlob>;
   /** Throws the upload and its parts away. An upload that is already gone is not an error. */
   abort(): Promise<void>;
@@ -414,8 +418,19 @@ function storedAs(head: BlobHead): Pick<BlobInfo, 'downloadAs' | 'encoding' | 'l
   };
 }
 
+// A multipart etag identifies the bytes, not the upload. Keep a per-upload marker in the
+// object's metadata and in the handle id so a later request can recognise its own completion.
+const MULTIPART_MARKER = 'upstash-multipart';
+const MARKER_FORMAT = /^mp1-[0-9a-f]{32}$/;
+
+function userMetadata(head: BlobHead): Record<string, string> {
+  if (!/-\d+"?$/.test(head.etag) || !MARKER_FORMAT.test(head.metadata[MULTIPART_MARKER] ?? '')) return head.metadata;
+  const { [MULTIPART_MARKER]: _marker, ...metadata } = head.metadata;
+  return metadata;
+}
+
 function infoOf(blob: BlobObject, head: BlobHead): BlobInfo {
-  return { ...blob, contentType: head.contentType, metadata: head.metadata, ...storedAs(head) };
+  return { ...blob, contentType: head.contentType, metadata: userMetadata(head), ...storedAs(head) };
 }
 
 // The digests storage checks on a PUT, each with the header it goes in and its length in bytes.
@@ -466,17 +481,30 @@ function partNumberOf(value: unknown, name: string): number {
   return value;
 }
 
-function uploadIdOf(value: unknown, name = 'uploadId'): string {
-  if (typeof value !== 'string' || !/^[\x21-\x7e]+$/.test(value)) throw new BlobError('invalid_input', { message: `${name}: expected the id multipart() returned` });
-  return value;
+function uploadIdOf(value: unknown): { uploadId: string; marker?: string } {
+  if (typeof value !== 'string' || !/^[\x21-\x7e]+$/.test(value)) throw new BlobError('invalid_input', { message: 'uploadId: expected the id multipart() returned' });
+  // Bare storage ids (for example from listMultipartUploads) still work, but cannot prove a retry.
+  const split = value.indexOf('.');
+  const marker = value.slice(0, split);
+  return split > 0 && MARKER_FORMAT.test(marker) && value.length > split + 1 ? { uploadId: value.slice(split + 1), marker } : { uploadId: value };
 }
 
 /** An HTTP date from a request header, or null when there is none or it does not parse. */
 function requestDate(value: string | null): Date | null {
-  if (value === null) return null;
-  // HTTP dates are GMT; the asctime form says no zone, which Date.parse would read as local time.
-  const ms = Date.parse(/\b(GMT|UTC|UT)\b|[+-]\d{4}\s*$|Z\s*$/i.test(value) ? value : `${value.trim()} GMT`);
-  return Number.isNaN(ms) ? null : new Date(ms);
+  if (!value) return null;
+  // Round-trip all three HTTP-date forms. Date.parse alone accepts bare years and rolls
+  // impossible dates into the next month. Obsolete formats also mean GMT, never local time.
+  let date = value.trim();
+  const asctime = /^(\w{3}) (\w{3}) ([ \d]\d) (\d{2}:\d{2}:\d{2}) (\d{4})$/.exec(date);
+  if (asctime) date = `${asctime[1]}, ${asctime[3]!.replace(' ', '0')} ${asctime[2]} ${asctime[5]} ${asctime[4]} GMT`;
+  const old = /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(\w{3})-(\d{2}) (\d{2}:\d{2}:\d{2}) GMT$/.exec(date);
+  if (old) {
+    const latest = new Date().getUTCFullYear() + 50;
+    const year = latest - ((latest - Number(old[4])) % 100);
+    date = `${old[1]!.slice(0, 3)}, ${old[2]} ${old[3]} ${year} ${old[5]} GMT`;
+  }
+  const parsed = new Date(date);
+  return Number.isFinite(parsed.getTime()) && parsed.toUTCString() === date ? parsed : null;
 }
 
 /**
@@ -491,14 +519,8 @@ function ifRangeHolds(ifRange: string, etag: string, uploadedAt: Date): boolean 
   return date !== null && Math.floor(date.getTime() / 1000) === Math.floor(uploadedAt.getTime() / 1000);
 }
 
-/** The body of a JSON document as text bytes: reads hand back what was stored, compressed or not. */
-function decoded(download: BlobDownload): ReadableStream<Uint8Array> {
-  const encoding = download.encoding?.trim().toLowerCase();
-  if (!encoding || encoding === 'identity') return download.body;
-  if (encoding === 'gzip' || encoding === 'deflate') return download.body.pipeThrough(new DecompressionStream(encoding) as unknown as TransformStream<Uint8Array, Uint8Array>);
-  void download.body.cancel();
-  throw new BlobError('invalid_input', { message: `${download.path} is stored with Content-Encoding: ${download.encoding}, which updateJson cannot read` });
-}
+// A failed client precondition is a 412; contention during a pinned internal read is not.
+class ReadPreconditionFailed extends BlobError {}
 
 // Workers otherwise compresses a body sent with a Content-Encoding header, so bytes stored already
 // encoded would go out encoded twice. Other runtimes ignore the field.
@@ -651,7 +673,7 @@ export class Bucket {
       throw unwrapBodyError(e, sent?.failure());
     }
     if (res.status === 412) {
-      await res.body?.cancel();
+      discard(res.body);
       if (options.allowOverwrite === false) {
         const head = await this.r2.head(path);
         throw new BlobError('already_exists', { message: `${path} already exists`, etag: head?.etag, size: head?.size });
@@ -662,14 +684,14 @@ export class Bucket {
       // A runtime that sent what the body held instead of what was declared gets a refusal back.
       const failure = sent?.failure();
       if (BlobError.is(failure)) {
-        await res.body?.cancel();
+        discard(res.body);
         throw failure;
       }
       const error = await errorFromResponse(res);
       if (error.code === 'checksum_mismatch' && digest) throw new BlobError('checksum_mismatch', { message: `the body did not match its ${digest.name}` });
       throw error;
     }
-    await res.body?.cancel();
+    discard(res.body);
     return { ...this.r2.blobObject(path, size, res.headers.get('etag') ?? '', new Date()), contentType };
   }
 
@@ -724,7 +746,7 @@ export class Bucket {
           signal: cancel.signal,
         });
         if (!res.ok) throw errorFromBody(res.status, await res.text());
-        await res.body?.cancel();
+        discard(res.body);
         const etag = res.headers.get('etag');
         if (!etag) throw new BlobError('request_failed', { message: `part ${n} landed without an etag`, status: 502 });
         etags[n - 1] = etag;
@@ -804,18 +826,23 @@ export class Bucket {
    * get() without the throw for a current copy, and with the raw head, which serve() answers from.
    * A 304's headers come back rather than an error, so serve() can repeat what storage sent with it.
    */
-  private async read(path: string, options: GetOptions): Promise<{ download: BlobDownload; head: BlobHead; notModified?: undefined } | { notModified: Headers }> {
+  private async read(path: string, options: GetOptions, method: 'GET' | 'HEAD' = 'GET'): Promise<{ download: BlobDownload; head: BlobHead; notModified?: undefined } | { notModified: Headers }> {
     const headers = conditionHeaders(options);
-    const range = rangeHeader(options.range);
+    // Range and If-Range apply only to GET. HEAD still evaluates the other preconditions.
+    const range = method === 'GET' ? rangeHeader(options.range) : undefined;
     if (range !== undefined) headers.range = range;
     for (let attempt = 1; ; attempt++) {
-      let res = await this.r2.fetch({ method: 'GET', path, headers });
+      let res = await this.r2.fetch({ method, path, headers, rawBody: true });
       if (res.status === 304) {
-        await res.body?.cancel();
+        discard(res.body);
         return { notModified: res.headers };
       }
+      if (res.status === 412) {
+        discard(res.body);
+        throw new ReadPreconditionFailed('conflict');
+      }
       if (res.status === 416) {
-        await res.body?.cancel();
+        discard(res.body);
         // Storage does not say how long the object is, and a route answers a 416 with it.
         const size = unsatisfiedSize(res.headers.get('content-range')) ?? (await this.r2.head(path).catch(() => undefined))?.size;
         throw new BlobError('range_not_satisfiable', { message: `the range ${range} starts at or past the end of ${path}`, size });
@@ -829,15 +856,19 @@ export class Bucket {
       // decodes, but then does not say what was stored; so the first answer says it, and a second
       // read of that same version, pinned by its etag, fetches the bytes. Only objects stored with
       // an encoding pay for it.
-      const stored = res.headers.get('content-encoding') ?? undefined;
-      if (encoded(stored)) {
+      // Conditions were checked on the first read. Keep its metadata even if someone rewrites
+      // the same bytes (and thus the same etag) with different headers before the second read.
+      const original = res.headers;
+      const stored = original.get('content-encoding') ?? undefined;
+      if (method === 'GET' && encoded(stored)) {
         const etag = res.headers.get('etag');
-        await res.body?.cancel().catch(() => {});
-        const pinned: Record<string, string> = etag ? { 'if-match': etag } : {};
+        discard(res.body);
+        if (!etag) throw new BlobError('request_failed', { message: 'encoded object has no etag' });
+        const pinned: Record<string, string> = { 'if-match': etag };
         if (range !== undefined) pinned.range = range;
         res = await this.r2.fetch({ method: 'GET', path, query: { 'response-content-encoding': 'identity' }, headers: pinned });
         if (res.status === 412) {
-          await res.body?.cancel();
+          discard(res.body);
           // Overwritten between the two reads: read the new version, from the top.
           if (attempt < 3) continue;
           throw new BlobError('conflict', { message: `${path} kept changing while it was read` });
@@ -846,16 +877,14 @@ export class Bucket {
       }
 
       try {
-        const head = headFromHeaders(res.headers);
-        if (stored !== undefined) head.contentEncoding = stored;
-        else delete head.contentEncoding;
+        const head = headFromHeaders(original);
         const part = res.status === 206 ? contentRange(res.headers.get('content-range')) : undefined;
         if (part && part.length !== head.size) throw new BlobError('request_failed', { message: 'storage answered a range whose length disagrees with its Content-Range' });
         const blob = this.r2.blobObject(path, part?.size ?? head.size, head.etag, head.uploadedAt);
         const body = res.body ?? new Blob([]).stream();
         return { head, download: { ...infoOf(blob, head), body, ...(part ? { range: { offset: part.offset, length: part.length } } : {}) } };
       } catch (error) {
-        await res.body?.cancel().catch(() => {});
+        discard(res.body);
         throw error;
       }
     }
@@ -875,15 +904,12 @@ export class Bucket {
    * @see node_modules/@upstash/blob/docs/bucket/reading.mdx
    */
   async serve(request: Request, path: string, options: ServeOptions = {}): Promise<Response> {
-    const extra = new Headers(options.headers);
     const disposition = options.downloadAs === undefined ? undefined : attachmentDisposition(options.downloadAs);
     const answer = (status: number, headers: Record<string, string>, body: ReadableStream<Uint8Array> | string | null = null): Response => {
-      const h = new Headers(headers);
-      extra.forEach((v, k) => {
-        if (k !== 'set-cookie') h.set(k, v);
-      });
-      // Headers joins Set-Cookie values into one, which browsers cannot split, so each is appended.
-      for (const cookie of extra.getSetCookie()) h.append('set-cookie', cookie);
+      // Clone rather than iterate the overrides: this preserves separate Set-Cookie lines even
+      // on Workers compatibility dates that predate Headers.getSetCookie().
+      const h = new Headers(options.headers);
+      for (const [name, value] of Object.entries(headers)) if (!h.has(name)) h.set(name, value);
       return new Response(body, { ...(h.has('content-encoding') ? SEND_AS_IS : {}), status, headers: h });
     };
     const method = request.method.toUpperCase();
@@ -907,26 +933,27 @@ export class Bucket {
     let read: Awaited<ReturnType<Bucket['read']>>;
     try {
       try {
-        read = await this.read(path, { ...conditions, range });
+        read = await this.read(path, { ...conditions, range }, method);
       } catch (e) {
         // A range past the end is a 416 only for the version the client holds; for another one the
         // whole file is the answer, so the current version decides.
         if (!BlobError.is(e) || e.code !== 'range_not_satisfiable' || ifRange === null) throw e;
         read = await this.read(path, conditions);
         if (!read.notModified && ifRangeHolds(ifRange, read.download.etag, read.download.uploadedAt)) {
-          await read.download.body.cancel();
-          throw new BlobError('range_not_satisfiable', { size: read.download.size });
+          discard(read.download.body);
+          // The file may have grown after the 416. Recheck the range on that version once.
+          read = await this.read(path, { ...conditions, range });
         }
       }
       if (!read.notModified && read.download.range && ifRange !== null && !ifRangeHolds(ifRange, read.download.etag, read.download.uploadedAt)) {
         // The client's part belongs to another version: the whole file, so two are never joined.
-        await read.download.body.cancel();
+        discard(read.download.body);
         read = await this.read(path, conditions);
       }
     } catch (e) {
       if (!BlobError.is(e)) throw e;
       if (e.code === 'not_found') return answer(404, { 'content-type': 'text/plain; charset=utf-8' }, method === 'HEAD' ? null : 'Not found');
-      if (e.code === 'conflict' && (ifMatch !== null || conditions.ifUnmodifiedSince)) return answer(412, {});
+      if (e instanceof ReadPreconditionFailed) return answer(412, {});
       if (e.code === 'range_not_satisfiable') return answer(416, e.size === undefined ? {} : { 'content-range': `bytes */${e.size}` });
       // A request header the SDK cannot send on (a byte past ASCII in If-Match): the client's mistake.
       if (e.code === 'invalid_input') return answer(400, {});
@@ -955,7 +982,7 @@ export class Bucket {
     if (head.contentEncoding) headers['content-encoding'] = head.contentEncoding;
     if (head.contentLanguage) headers['content-language'] = head.contentLanguage;
     if (file.range) headers['content-range'] = `bytes ${file.range.offset}-${file.range.offset + file.range.length - 1}/${file.size}`;
-    if (method === 'HEAD') await file.body.cancel();
+    if (method === 'HEAD') discard(file.body);
     return answer(file.range ? 206 : 200, headers, method === 'HEAD' ? null : file.body);
   }
 
@@ -1017,10 +1044,11 @@ export class Bucket {
     const expiresIn = options.expiresIn === undefined ? MAX_PRESIGN_SECONDS : Math.floor(parseDuration(options.expiresIn, 'expiresIn') / 1000);
     if (options.part !== undefined || options.uploadId !== undefined) {
       const partNumber = partNumberOf(options.part, 'part');
-      const uploadId = uploadIdOf(options.uploadId);
+      const { uploadId } = uploadIdOf(options.uploadId);
       for (const name of ['contentType', 'cache', 'metadata', 'allowOverwrite', 'downloadAs', 'encoding', 'language'] as const) {
         if (options[name] !== undefined) {
-          throw new BlobError('invalid_input', { message: `${name}: not taken with part, since a part is stored as the upload says`, hint: `pass ${name} to multipart() when the upload starts` });
+          const hint = name === 'allowOverwrite' ? 'pass allowOverwrite to complete()' : `pass ${name} to multipart() when the upload starts`;
+          throw new BlobError('invalid_input', { message: `${name}: not taken with part`, hint });
         }
       }
       const headers: Record<string, string> = {};
@@ -1049,7 +1077,7 @@ export class Bucket {
   async del(target: DeleteTarget): Promise<void> {
     if (typeof target === 'string') {
       const res = await this.r2.fetch({ method: 'DELETE', path: target });
-      await res.body?.cancel();
+      discard(res.body);
       if (!res.ok && res.status !== 404) throw await errorFromResponse(res);
       return;
     }
@@ -1110,7 +1138,7 @@ export class Bucket {
   multipart(path: string, uploadId: string): Promise<MultipartHandle>;
   async multipart(path: string, optionsOrId: StartMultipartOptions | string = {}): Promise<MultipartHandle> {
     encodeKey(path);
-    if (typeof optionsOrId === 'string') return this.handle(path, uploadIdOf(optionsOrId));
+    if (typeof optionsOrId === 'string') return this.handle(path, optionsOrId);
     const options = optionsOrId ?? {};
     const presentation = presentationHeaders(options);
     // Resolved before the header is written, as put() does: visibility decides the cache-control.
@@ -1121,14 +1149,20 @@ export class Bucket {
       ...metaHeaders(options.metadata),
       ...presentation,
     };
-    return this.handle(path, await this.r2.createMultipart(path, headers));
+    const key = `x-amz-meta-${MULTIPART_MARKER}`;
+    if (Object.hasOwn(headers, key)) throw new BlobError('invalid_input', { message: `metadata.${MULTIPART_MARKER} is reserved for multipart uploads` });
+    const marker = `mp1-${crypto.randomUUID().replaceAll('-', '')}`;
+    headers[key] = marker;
+    const uploadId = await this.r2.createMultipart(path, headers);
+    return this.handle(path, `${marker}.${uploadId}`);
   }
 
-  private handle(path: string, uploadId: string): MultipartHandle {
+  private handle(path: string, id: string): MultipartHandle {
     const r2 = this.r2;
+    const { uploadId, marker } = uploadIdOf(id);
     return {
       path,
-      uploadId,
+      uploadId: id,
       async uploadPart(partNumber, body, options = {}) {
         const n = partNumberOf(partNumber, 'partNumber');
         const sent = await partBody(body, options.size);
@@ -1142,12 +1176,12 @@ export class Bucket {
         if (!res.ok) {
           const failure = sent.failure?.();
           if (BlobError.is(failure)) {
-            await res.body?.cancel();
+            discard(res.body);
             throw failure;
           }
           throw await errorFromResponse(res);
         }
-        await res.body?.cancel();
+        discard(res.body);
         const etag = res.headers.get('etag');
         if (!etag) throw new BlobError('request_failed', { message: `part ${n} landed without an etag`, status: 502 });
         return { partNumber: n, etag };
@@ -1158,7 +1192,7 @@ export class Bucket {
       async complete(parts, options = {}) {
         if (!Array.isArray(parts) || parts.length === 0) throw new BlobError('invalid_input', { message: 'complete(parts): expected the parts uploadPart() returned' });
         const seen = new Set<number>();
-        const list = parts.map((p) => {
+        const list = Array.from(parts, (p) => {
           const n = partNumberOf(p?.partNumber, 'partNumber');
           if (seen.has(n)) throw new BlobError('invalid_input', { message: `complete(parts): part ${n} is listed twice` });
           seen.add(n);
@@ -1179,12 +1213,11 @@ export class Bucket {
             const head = await r2.head(path).catch(() => undefined);
             throw new BlobError('already_exists', { message: `${path} already exists`, hint, etag: head?.etag, size: head?.size });
           }
-          // A retry after an answer that never arrived: the upload is gone because it completed. The
-          // object at the path is this upload's when its etag is the one these parts make.
-          if (BlobError.is(e) && e.code === 'not_found') {
+          // A gone upload could also have been aborted or refused. Check both the upload and its parts.
+          if (marker && BlobError.is(e) && e.code === 'not_found') {
             const expected = multipartEtag(list);
-            const head = expected === undefined ? undefined : await r2.head(path).catch(() => undefined);
-            if (head && head.etag.replace(/^"|"$/g, '') === expected) {
+            const head = expected === undefined ? undefined : await r2.head(path);
+            if (head && head.metadata[MULTIPART_MARKER] === marker && head.etag.replace(/^"|"$/g, '') === expected) {
               return { ...r2.blobObject(path, head.size, head.etag, head.uploadedAt), contentType: head.contentType };
             }
           }
@@ -1193,7 +1226,11 @@ export class Bucket {
         // Storage answers a completion with the etag alone; the size and type are the object's.
         const head = await r2.head(path);
         if (!head) throw new BlobError('not_found', { message: `${path} was not found after completing it` });
-        return { ...r2.blobObject(path, head.size, etag || head.etag, head.uploadedAt), contentType: head.contentType };
+        // An overwrite can land between the completion and HEAD, even one with the same bytes.
+        if (!etag || etag.replace(/^"|"$/g, '') !== head.etag.replace(/^"|"$/g, '') || (marker && head.metadata[MULTIPART_MARKER] !== marker)) {
+          throw new BlobError('conflict', { message: `${path} changed after the upload completed` });
+        }
+        return { ...r2.blobObject(path, head.size, head.etag, head.uploadedAt), contentType: head.contentType };
       },
       async abort() {
         await r2.abortMultipart(path, uploadId);
@@ -1220,7 +1257,7 @@ export class Bucket {
     if (!upload || typeof upload !== 'object') throw new BlobError('invalid_input', { message: 'abortMultipartUpload({ path, uploadId }): an upload is required' });
     if (typeof upload.uploadId !== 'string' || !upload.uploadId) throw new BlobError('invalid_input', { message: 'abortMultipartUpload({ path, uploadId }): uploadId is required' });
     encodeKey(upload.path);
-    await this.r2.abortMultipart(upload.path, upload.uploadId);
+    await this.r2.abortMultipart(upload.path, uploadIdOf(upload.uploadId).uploadId);
   }
 
   /**
@@ -1249,13 +1286,15 @@ export class Bucket {
       // source and sent back as it was.
       const src = await this.r2.head(from);
       if (!src) throw new BlobError('not_found', { message: `${from} not found` });
+      if (!src.etag) throw new BlobError('request_failed', { message: 'copy source has no etag' });
+      headers['x-amz-copy-source-if-match'] = src.etag;
       headers['x-amz-metadata-directive'] = 'REPLACE';
       headers['content-type'] = options.contentType ?? src.contentType;
       headers['cache-control'] =
         options.cache !== undefined ? cacheControl(options.cache, this.r2.visibility()) : (src.cacheControl ?? cacheControl(this.defaultCache, this.r2.visibility()));
       const kept: Record<string, string | undefined> = { 'content-disposition': src.contentDisposition, 'content-encoding': src.contentEncoding, 'content-language': src.contentLanguage };
       for (const [name, value] of Object.entries({ ...kept, ...given })) if (value) headers[name] = value;
-      Object.assign(headers, metaHeaders(options.metadata ?? src.metadata));
+      Object.assign(headers, metaHeaders(options.metadata ?? userMetadata(src)));
     }
     const res = await this.r2.fetch({ method: 'PUT', path: to, headers });
     const xml = await res.text();
@@ -1298,13 +1337,18 @@ export class Bucket {
       let metadata: Record<string, string> | undefined;
       let kept: PresentationOptions = {};
       try {
-        const res = await this.get(path);
-        const text = await new Response(decoded(res)).text();
+        // Unlike get(), JSON needs the decoded document. Leave fetch's native decompression on
+        // (including Brotli on runtimes without a Brotli DecompressionStream).
+        const response = await this.r2.fetch({ method: 'GET', path });
+        if (!response.ok) throw await errorFromResponse(response);
+        const text = await response.text();
+        const head = headFromHeaders(response.headers);
+        const res = storedAs(head);
         // An object that exists but is empty reads as null: there is no JSON document in it either
         // way, so the callback is handed the same "nothing here yet" both times.
         prev = text.length ? (JSON.parse(text) as T) : null;
-        etag = res.etag;
-        metadata = res.metadata;
+        etag = head.etag;
+        metadata = userMetadata(head);
         // The document is written back uncompressed, so only the filename and language carry over.
         // A value another tool stored that put() would refuse is dropped rather than failing every attempt.
         kept = Object.fromEntries(
