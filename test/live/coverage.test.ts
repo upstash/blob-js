@@ -202,7 +202,7 @@ describe('serve', () => {
       const held = await bucket.serve(req({ range: 'bytes=0-9', 'if-range': put.etag }), path);
       expect([held.status, (await held.arrayBuffer()).byteLength]).toEqual([206, 10]);
       const dated = await bucket.serve(req({ range: 'bytes=0-9', 'if-range': lastModified }), path);
-      expect([dated.status, (await dated.arrayBuffer()).byteLength]).toEqual([206, 10]);
+      expect([dated.status, (await dated.arrayBuffer()).byteLength]).toEqual([200, 100_000]);
 
       const head = await bucket.serve(req({}, 'HEAD'), path);
       expect([head.status, head.headers.get('content-length'), head.body]).toEqual([200, '100000', null]);

@@ -507,16 +507,13 @@ function requestDate(value: string | null): Date | null {
   return Number.isFinite(parsed.getTime()) && parsed.toUTCString() === date ? parsed : null;
 }
 
-/**
- * RFC 9110 13.1.5: the range holds only for the version the client has. A strong etag must match
- * exactly and a date must equal Last-Modified; a weak etag, or anything else, never holds.
- */
-function ifRangeHolds(ifRange: string, etag: string, uploadedAt: Date): boolean {
-  const value = ifRange.trim();
-  if (value.startsWith('"')) return value === etag;
-  if (/^W\//i.test(value)) return false;
-  const date = requestDate(value);
-  return date !== null && Math.floor(date.getTime() / 1000) === Math.floor(uploadedAt.getTime() / 1000);
+// Storage etags are ASCII. Strip nonmatching obs-text tags from mixed HTTP lists without
+// splitting commas inside a quoted tag. Leave malformed and single values to conditionHeaders.
+function requestEtags(value: string | null): string | null {
+  if (!value || !value.includes(',') || !/[\x80-\xff]/.test(value)) return value;
+  const tags = value.match(/(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"/g);
+  if (!tags || tags.length < 2) return value;
+  return tags.filter((tag) => !/[\x80-\xff]/.test(tag)).join(', ') || value;
 }
 
 // A failed client precondition is a 412; contention during a pinned internal read is not.
@@ -844,7 +841,19 @@ export class Bucket {
       if (res.status === 416) {
         discard(res.body);
         // Storage does not say how long the object is, and a route answers a 416 with it.
-        const size = unsatisfiedSize(res.headers.get('content-range')) ?? (await this.r2.head(path).catch(() => undefined))?.size;
+        let size = unsatisfiedSize(res.headers.get('content-range'));
+        if (size === undefined) {
+          size = (await this.r2.head(path).catch(() => undefined))?.size;
+          // If the fallback HEAD now covers the requested bytes, the object grew. Retry the
+          // range rather than claiming the new size was the one that caused the 416.
+          if (size && range) {
+            const [start, end] = range.slice('bytes='.length).split('-');
+            if (start ? Number(start) < size : Number(end) > 0) {
+              if (attempt < 3) continue;
+              size = undefined;
+            }
+          }
+        }
         throw new BlobError('range_not_satisfiable', { message: `the range ${range} starts at or past the end of ${path}`, size });
       }
       if (!res.ok) throw await errorFromResponse(res);
@@ -918,8 +927,8 @@ export class Bucket {
     // RFC 9110 13.2.2: If-Unmodified-Since only counts without If-Match, If-Modified-Since only
     // without If-None-Match.
     const req = request.headers;
-    const ifMatch = req.get('if-match');
-    const ifNoneMatch = req.get('if-none-match');
+    const ifMatch = requestEtags(req.get('if-match'));
+    const ifNoneMatch = requestEtags(req.get('if-none-match'));
     const conditions: GetOptions = {
       ifMatch,
       ifUnmodifiedSince: ifMatch === null ? requestDate(req.get('if-unmodified-since')) : null,
@@ -927,8 +936,8 @@ export class Bucket {
       ifModifiedSince: ifNoneMatch === null ? requestDate(req.get('if-modified-since')) : null,
     };
     const ifRange = req.get('if-range');
-    // A weak etag or a value that is not a validator can never hold, so the range is not worth asking for.
-    const range = ifRange !== null && !/^\s*"/.test(ifRange) && requestDate(ifRange) === null ? null : req.get('range');
+    // Two writes can share a Last-Modified second, so only a strong etag can safely resume.
+    const range = ifRange === null || ifRange.startsWith('"') ? req.get('range') : null;
 
     let read: Awaited<ReturnType<Bucket['read']>>;
     try {
@@ -939,13 +948,13 @@ export class Bucket {
         // whole file is the answer, so the current version decides.
         if (!BlobError.is(e) || e.code !== 'range_not_satisfiable' || ifRange === null) throw e;
         read = await this.read(path, conditions);
-        if (!read.notModified && ifRangeHolds(ifRange, read.download.etag, read.download.uploadedAt)) {
+        if (!read.notModified && ifRange === read.download.etag) {
           discard(read.download.body);
           // The file may have grown after the 416. Recheck the range on that version once.
           read = await this.read(path, { ...conditions, range });
         }
       }
-      if (!read.notModified && read.download.range && ifRange !== null && !ifRangeHolds(ifRange, read.download.etag, read.download.uploadedAt)) {
+      if (!read.notModified && read.download.range && ifRange !== null && ifRange !== read.download.etag) {
         // The client's part belongs to another version: the whole file, so two are never joined.
         discard(read.download.body);
         read = await this.read(path, conditions);

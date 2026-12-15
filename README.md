@@ -68,7 +68,8 @@ export async function GET(request: Request) {
 `serve(request, path, { headers?, downloadAs? })` answers like a static file server: `Range` (206,
 416), `If-Range`, `If-None-Match` / `If-Modified-Since` (304), `If-Match` / `If-Unmodified-Since`
 (412), HEAD, and 405 for other methods, with the type, length, etag, cache and download headers the
-file was stored with. A missing file is a 404 Response; other storage errors throw.
+file was stored with. A missing file is a 404 Response; other storage errors throw. For `If-Range`,
+use a strong etag. Dates and weak etags get the whole file: two writes can share a timestamp.
 
 ### Multipart, step by step
 

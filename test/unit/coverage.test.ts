@@ -542,12 +542,31 @@ describe('serve', () => {
     }
   });
 
+  test('a valid etag still matches alongside a non-ASCII tag with a comma', async () => {
+    storeOne();
+    const list = '"café,au-lait", "v1"';
+    expect((await bucket().serve(req({ 'if-none-match': list }), 'v.mp4')).status).toBe(304);
+    expect((await bucket().serve(req({ 'if-match': list }), 'v.mp4')).status).toBe(200);
+  });
+
+  test('retries a range covered by a larger object at the fallback HEAD', async () => {
+    storeOne();
+    const next = r2Handler;
+    r2Handler = () => {
+      r2Handler = next;
+      return new Response(null, { status: 416 });
+    };
+    const result = await bucket().serve(req({ range: 'bytes=5-' }), 'v.mp4');
+    expect([result.status, await result.text()]).toEqual([206, '56789']);
+    expect(calls.map((c) => c.method)).toEqual(['GET', 'HEAD', 'GET']);
+  });
+
   test('If-Range: the part for the version the client has, the whole file for any other', async () => {
     storeOne();
     const held = await bucket().serve(req({ range: 'bytes=0-1', 'if-range': '"v1"' }), 'v.mp4');
     expect([held.status, await held.text()]).toEqual([206, '01']);
     const dated = await bucket().serve(req({ range: 'bytes=0-1', 'if-range': LAST_MODIFIED }), 'v.mp4');
-    expect(dated.status).toBe(206);
+    expect([dated.status, await dated.text()]).toEqual([200, TEN]);
     calls = [];
     const other = await bucket().serve(req({ range: 'bytes=0-1', 'if-range': '"v0"' }), 'v.mp4');
     expect([other.status, await other.text(), calls.length]).toEqual([200, TEN, 2]);
