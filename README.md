@@ -29,8 +29,15 @@ await bucket.updateJson<Settings>('u/7.json', (prev) => ({ ...(prev ?? {}), them
 
 - `get` and `info` throw `not_found` rather than returning `undefined`; `list` returns keys, sizes,
   etags and urls, without metadata. `cursor` is set only while more remains.
+- `get(path, { range, ifNoneMatch, ifModifiedSince, ifMatch, ifUnmodifiedSince })` reads part of an
+  object or reads it only if it changed. `range` is `{ offset, length }`, `{ offset }`, `{ suffix }`
+  or a request's `Range` header; a partial answer sets `download.range` and keeps `size` the whole
+  object's. A current copy throws `not_modified` (304, with `etag`), a range starting at or past the
+  end throws `range_not_satisfiable` (416, with `size`), and a failed `ifMatch` throws `conflict`.
 - A body over 16 MB goes up as multipart; `{ multipart: '100mb' | true | false }` moves the line.
-  `allowOverwrite: false` and `ifUnchanged` are single-PUT only.
+  `allowOverwrite: false`, `ifUnchanged` and `sha256` are single-PUT only.
+- `{ sha256 }` (hex or the 32 bytes) has storage check the body: a mismatch throws
+  `checksum_mismatch` and nothing is stored. The SDK does not hash the body itself.
 - `updateJson` is a compare-and-set loop (`If-Match`, or `If-None-Match: *` when nothing is there),
   retried on conflict with a short jittered pause, up to `maxAttempts` times (default 6).
 - `copy` and `move` take `{ contentType, cache, metadata }`; whatever is not given is carried over
@@ -305,7 +312,7 @@ See [installation instructions](https://upstash.com/docs/agent-resources/skills#
 
 ### Development
 
-Use pnpm 10.33.0 for dependency management and Bun for the test runner, matching the
+Use pnpm 10.34.9 for dependency management and Bun for the test runner, matching the
 other SDKs. Dependencies have a seven-day minimum release age.
 
 ```bash

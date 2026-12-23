@@ -444,10 +444,10 @@ export async function answerError(
   if (onError) {
     const mapped = await onError(e, request, details);
     if (mapped instanceof Response) return mapped;
-    if (BlobError.is(mapped)) return Response.json(mapped.toJSON(), { status: mapped.status });
+    if (BlobError.is(mapped)) return Response.json(mapped.toJSON(), { status: errorStatus(mapped.status) });
   }
   const shown = forBrowser(e);
-  if (BlobError.is(shown)) return Response.json(shown.toJSON(), { status: shown.status });
+  if (BlobError.is(shown)) return Response.json(shown.toJSON(), { status: errorStatus(shown.status) });
   const status = statusOf(e);
   if (status !== undefined) {
     // An auth check that threw its own 401 reaches the browser as code 'unauthorized', so a caller
@@ -584,6 +584,11 @@ function nameUsable(name: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** A refusal is a 4xx or 5xx: a not_modified (304) that escaped a hook cannot carry a JSON body. */
+function errorStatus(status: number): number {
+  return statusOf({ status }) ?? 500;
 }
 
 /** An app error that named an HTTP status meant it; anything else is a bug and stays a throw. */

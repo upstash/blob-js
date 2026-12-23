@@ -3,11 +3,14 @@ export type BlobErrorCode =
   | 'not_found'
   | 'already_exists'
   | 'conflict'
+  | 'not_modified'
+  | 'range_not_satisfiable'
   | 'content_type_not_allowed'
   | 'invalid_input'
   | 'too_large'
   | 'empty_body'
   | 'length_required'
+  | 'checksum_mismatch'
   | 'signature_mismatch'
   | 'unauthorized'
   | 'forbidden'
@@ -23,11 +26,14 @@ export const STATUS: Record<BlobErrorCode, number> = {
   not_found: 404,
   already_exists: 409,
   conflict: 409,
+  not_modified: 304,
+  range_not_satisfiable: 416,
   content_type_not_allowed: 400,
   invalid_input: 400,
   too_large: 413,
   empty_body: 400,
   length_required: 411,
+  checksum_mismatch: 400,
   signature_mismatch: 403,
   unauthorized: 401,
   forbidden: 403,
@@ -44,11 +50,14 @@ const DEFAULT_MESSAGE: Record<BlobErrorCode, string> = {
   not_found: 'not found',
   already_exists: 'already exists',
   conflict: 'the object changed since it was read',
+  not_modified: 'not modified since the copy the caller has',
+  range_not_satisfiable: 'the range starts at or past the end of the object',
   content_type_not_allowed: 'content type not allowed',
   invalid_input: 'invalid input',
   too_large: 'too large',
   empty_body: 'empty body',
   length_required: 'length required',
+  checksum_mismatch: 'the body did not match its sha256',
   signature_mismatch: 'signature mismatch',
   unauthorized: 'unauthorized',
   forbidden: 'forbidden',
@@ -94,7 +103,7 @@ export interface BlobErrorOptions {
   status?: number;
   /** partial_delete: the paths that survived. */
   failed?: string[];
-  /** already_exists: what is already there. */
+  /** already_exists: what is already there. not_modified: the current etag. range_not_satisfiable: the object's size. */
   etag?: string;
   size?: number;
   /** mint_backoff and rate_limited: seconds the service asked the caller to wait. */

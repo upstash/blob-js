@@ -456,6 +456,7 @@ export function errorFromBody(status: number, xml: string): BlobError {
   if (status === 429 || code === 'SlowDown' || code === 'TooManyRequests') return new BlobError('rate_limited', { message: 'storage rate limited the request' });
   if (status === 503) return new BlobError('not_ready');
   if (status === 413 || code === 'EntityTooLarge') return new BlobError('too_large');
+  if (code === 'BadDigest') return new BlobError('checksum_mismatch');
   return new BlobError('request_failed', {
     // Storage's own message is for whoever debugs the app, not for a user it would be shown to.
     message: `storage responded ${status}${code ? ` ${code}` : ''}`,
