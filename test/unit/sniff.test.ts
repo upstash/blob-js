@@ -196,11 +196,20 @@ describe('expandContentTypes', () => {
 describe('checkContentType: the allow list', () => {
   const images = expandContentTypes(['image/png', 'image/jpeg']);
 
+  test('with a file name, the refusal names the file and keeps the types on the hint', () => {
+    const e = thrown(() => checkContentType('text/plain', undefined, images, 'notes.txt'));
+    expect(e.message).toBe('notes.txt is not a supported file type');
+    expect(e.hint).toBe('text/plain is not in contentTypes: image/png, image/jpeg');
+    const lie = thrown(() => checkContentType('image/png', GIF, images, 'cat.png'));
+    expect(lie.message).toBe("The contents of cat.png don't match its file type");
+    expect(lie.hint).toContain('image/gif');
+  });
+
   test('a declared type outside the list is rejected with the list as the hint', () => {
     const e = thrown(() => checkContentType('image/gif', GIF, images));
     expect(e.code).toBe('content_type_not_allowed');
-    expect(e.message).toContain('image/gif is not allowed');
-    expect(e.hint).toBe('allowed: image/png, image/jpeg');
+    expect(e.message).toBe('This file type is not supported');
+    expect(e.hint).toBe('image/gif is not in contentTypes: image/png, image/jpeg');
   });
 
   test('the list is checked before the bytes, with or without them', () => {
@@ -210,7 +219,7 @@ describe('checkContentType: the allow list', () => {
 
   test('charset and other parameters are stripped', () => {
     expect(() => checkContentType('IMAGE/PNG; charset=binary', PNG, images)).not.toThrow();
-    expect(thrown(() => checkContentType('image/gif; charset=binary', GIF, images)).message).toContain('image/gif is not allowed');
+    expect(thrown(() => checkContentType('image/gif; charset=binary', GIF, images)).hint).toContain('image/gif is not in contentTypes');
   });
 
   test('aliases are the same type on both sides', () => {
@@ -232,14 +241,14 @@ describe('checkContentType: refuses a proven conflict, and only that', () => {
     const e = thrown(() => checkContentType('image/png', GIF, expandContentTypes(['image/png', 'image/gif'])));
     expect(e.code).toBe('content_type_not_allowed');
     expect(e.status).toBe(400);
-    expect(e.message).toContain('image/gif');
-    expect(e.message).toContain('image/png');
+    expect(e.hint).toContain('image/gif');
+    expect(e.hint).toContain('image/png');
     expect(e.hint).toContain('contentTypes');
   });
 
   test('the renamed archive, which is the case this exists for', () => {
-    expect(thrown(() => checkContentType('image/png', ZIP, images)).message).toContain('application/zip');
-    expect(thrown(() => checkContentType('image/jpeg', PDF, images)).message).toContain('application/pdf');
+    expect(thrown(() => checkContentType('image/png', ZIP, images)).hint).toContain('application/zip');
+    expect(thrown(() => checkContentType('image/jpeg', PDF, images)).hint).toContain('application/pdf');
   });
 
   test('bytes that prove nothing pass: the check never guesses', () => {

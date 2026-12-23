@@ -1,4 +1,4 @@
-import { BlobError } from '../shared/errors.ts';
+import { BlobError, USER_MESSAGE, userMessageForStatus, warnDev } from '../shared/errors.ts';
 import { protocolOf, UPLOAD_PROTOCOL } from '../shared/protocol.ts';
 import type { CompletedBlob, UploadSnapshot, UploadTask, WireAnswer, WireBeginResponse, WireEndResponse, WireLanded, WirePartsResponse } from '../shared/types.ts';
 import { SNIFF_BYTES } from '../shared/units.ts';
@@ -283,7 +283,8 @@ class Task implements InternalTask {
         if (this.status === 'canceled' || isAbort(e)) return;
         // A network failure or the app's own headers() throw is a BlobError by the time it gets here.
         // What is not is a bug, and that is not a 503 the caller should wait out.
-        this.error = BlobError.is(e) ? e : new BlobError('request_failed', { message: e instanceof Error ? e.message : String(e), cause: e });
+        this.error = BlobError.is(e) ? e : new BlobError('request_failed', { message: USER_MESSAGE.retry, hint: e instanceof Error ? e.message : String(e), cause: e });
+        warnDev(this.error);
         this.status = 'error';
         this.inflight.clear();
         this.notify();
@@ -417,7 +418,7 @@ class Task implements InternalTask {
     if (failure !== undefined) throw failure;
     if (this.cancelController.signal.aborted) throw abortError();
     const missing = [...this.parts.values()].filter((p) => !p.etag);
-    if (missing.length) throw new BlobError('request_failed', { message: `${missing.length} parts did not land`, status: 503 });
+    if (missing.length) throw new BlobError('request_failed', { message: USER_MESSAGE.retry, hint: `${missing.length} parts did not land`, status: 503 });
   }
 
   private waitResume(): Promise<void> {
@@ -437,7 +438,7 @@ class Task implements InternalTask {
     await this.batch;
     const signed = this.urls.get(n);
     if (signed) return signed;
-    if (attempt >= MAX_URL_BATCHES) throw new BlobError('request_failed', { message: `the route did not sign part ${n}`, status: 503 });
+    if (attempt >= MAX_URL_BATCHES) throw new BlobError('request_failed', { message: USER_MESSAGE.retry, hint: `the route did not sign part ${n}`, status: 503 });
     return this.urlFor(n, attempt + 1);
   }
 
@@ -537,10 +538,14 @@ class Task implements InternalTask {
           this.notify();
         }
       }
+      const attempts = `failed after ${httpAttempts + netAttempts} attempts${lastStatus ? ` (last status ${lastStatus})` : ''}`;
+      const blocked = netAttempts > 0 && !sentBytes;
       throw new BlobError('request_failed', {
-        message: `upload failed after ${httpAttempts + netAttempts} attempts${lastStatus ? ` (last status ${lastStatus})` : ''}`,
+        // Nothing sent and the browser online is the bucket's CORS list, which only the developer
+        // can fix; offline is the user's to fix; anything else is worth another try.
+        message: blocked ? (isOffline() ? USER_MESSAGE.offline : USER_MESSAGE.later) : USER_MESSAGE.retry,
         status: 503,
-        hint: netAttempts > 0 && !sentBytes ? corsHint() : 'the parts that landed are kept: task.retry(), or pick the same file again',
+        hint: blocked && !isOffline() ? `${attempts}: ${corsHint()}` : `${attempts}; the parts that landed are kept: task.retry(), or pick the same file again`,
       });
     } finally {
       cancel.removeEventListener('abort', onCancel);
@@ -558,7 +563,7 @@ class Task implements InternalTask {
     try {
       payload = JSON.stringify({ ...body, protocol: UPLOAD_PROTOCOL });
     } catch (e) {
-      throw new BlobError('invalid_input', { message: `input has to be JSON: ${e instanceof Error ? e.message : String(e)}`, cause: e });
+      throw new BlobError('invalid_input', { message: USER_MESSAGE.later, hint: `input has to be JSON: ${e instanceof Error ? e.message : String(e)}`, cause: e });
     }
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (signal?.aborted) throw abortError();
@@ -583,7 +588,7 @@ class Task implements InternalTask {
         });
       } catch (e) {
         if (isAbort(e) || signal?.aborted) throw abortError();
-        last = new BlobError('request_failed', { message: 'could not reach the upload route', status: 503, cause: e });
+        last = new BlobError('request_failed', { message: USER_MESSAGE.offline, hint: 'could not reach the upload route', status: 503, cause: e });
         if (attempt === attempts - 1) break;
         await clock.sleep(backoffMs(attempt), signal);
         continue;
@@ -607,7 +612,7 @@ class Task implements InternalTask {
         // A refusal whose body dropped is still that refusal. Only a success cut off mid-body is a
         // network failure, retried like one.
         if (res.ok) {
-          last = new BlobError('request_failed', { message: "the upload route's response was cut off", status: 503, cause: e });
+          last = new BlobError('request_failed', { message: USER_MESSAGE.retry, hint: "the upload route's response was cut off", status: 503, cause: e });
           if (attempt === attempts - 1) break;
           await clock.sleep(backoffMs(attempt), signal);
           continue;
@@ -624,7 +629,7 @@ class Task implements InternalTask {
         this.protocol = protocolOf((json as WireAnswer | undefined)?.protocol);
         return json;
       }
-      const err = BlobError.fromJSON(json, res.status) ?? BlobError.fromStatus(res.status, { message: routeMessage(json, res) });
+      const err = BlobError.fromJSON(json, res.status) ?? fromRouteStatus(json, res);
       if (classify(res.status) !== 'retry') throw err;
       last = err;
       if (attempt === attempts - 1) break;
@@ -637,7 +642,7 @@ class Task implements InternalTask {
 // 502 and not the 500 of a bug: the route did its part, it is its answer that went missing.
 function answerLost(cause?: unknown): BlobError {
   return new BlobError('request_failed', {
-    message: "the upload completed, but the route's answer was lost",
+    message: "The upload may have finished, but it couldn't be confirmed. Check before uploading again",
     status: 502,
     hint: 'the route answered 2xx, so the file should be stored and onUploadComplete should have run: check the app before uploading again',
     cause,
@@ -679,16 +684,66 @@ function sameOrigin(url: string): boolean {
 }
 
 function putError(status: number, afterRepresign: boolean): BlobError {
-  if (afterRepresign) return new BlobError('signature_mismatch');
-  if (status === 413) return new BlobError('too_large', { message: 'storage refused the body as too large' });
-  return new BlobError('request_failed', { message: `storage responded ${status}`, status: status || 503 });
+  if (afterRepresign) return new BlobError('signature_mismatch', { message: USER_MESSAGE.later });
+  if (status === 413) return new BlobError('too_large', { message: 'The file is too large', hint: 'storage refused the body as too large' });
+  return new BlobError('request_failed', { message: USER_MESSAGE.retry, hint: `storage responded ${status}`, status: status || 503 });
 }
 
-export function routeMessage(json: unknown, res: { status: number; statusText: string }): string {
+/**
+ * The route's own words when it wrote any, which the app chose for its users. A 5xx's words are a
+ * crash's ('connect ECONNREFUSED ...'), not a choice. On a 404, 405 or 415 a framework's `message`
+ * refuses the request before the app ran ('Cannot POST /api/upload'). Frameworks like Fastify put the
+ * status's reason phrase on `error`, and some apps a code ('NOT_AUTHENTICATED', 'not_signed_in');
+ * nobody chose those either.
+ */
+export function routeMessage(json: unknown, status: number): string | undefined {
+  if (status >= 500) return undefined;
+  const chosen = (v: unknown): v is string =>
+    typeof v === 'string' && v !== '' && !REASON_PHRASES.has(v.toLowerCase()) && !/^[A-Z0-9_.:-]+$/.test(v) && !/^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(v);
   const err = (json as { error?: unknown } | undefined)?.error;
-  if (typeof err === 'string' && err) return err;
-  if (typeof (json as { message?: unknown } | undefined)?.message === 'string') return (json as { message: string }).message;
-  return res.statusText || `request failed with ${res.status}`;
+  if (chosen(err)) return err;
+  if (status === 404 || status === 405 || status === 415) return undefined;
+  const message = (json as { message?: unknown } | undefined)?.message;
+  return chosen(message) ? message : undefined;
+}
+
+const REASON_PHRASES = new Set(
+  [
+    'Bad Request',
+    'Unauthorized',
+    'Payment Required',
+    'Forbidden',
+    'Not Found',
+    'Method Not Allowed',
+    'Not Acceptable',
+    'Request Timeout',
+    'Conflict',
+    'Gone',
+    'Length Required',
+    'Precondition Failed',
+    'Payload Too Large',
+    'Content Too Large',
+    'Request Entity Too Large',
+    'Unsupported Media Type',
+    'Unprocessable Entity',
+    'Unprocessable Content',
+    'Too Many Requests',
+  ].map((p) => p.toLowerCase()),
+);
+
+/**
+ * A route that answered with a status and no BlobError body: the app's own message when it wrote one,
+ * otherwise a plain one for the status. The status, and words not shown, go on the hint.
+ */
+export function fromRouteStatus(json: unknown, res: { status: number; statusText: string }): BlobError {
+  const shown = routeMessage(json, res.status);
+  const said = shown === undefined ? (routeMessage(json, 0) ?? '') : '';
+  const hint = `the route answered ${res.status}${res.statusText ? ` ${res.statusText}` : ''}${said ? `: ${said}` : ''}`;
+  return BlobError.fromStatus(res.status, { message: shown ?? userMessageForStatus(res.status), hint });
+}
+
+function isOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
 }
 
 export async function resolveHeaders(h: HeadersProvider | undefined): Promise<Record<string, string>> {
