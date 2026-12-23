@@ -20,6 +20,14 @@ export type {
   S3Config,
   CopyOptions,
   UpdateJsonOptions,
+  PresentationOptions,
+  Digest,
+  ServeOptions,
+  StartMultipartOptions,
+  MultipartHandle,
+  UploadedPart,
+  UploadPartOptions,
+  CompleteMultipartOptions,
 } from './server/bucket.ts';
 export type { PutBody } from './server/body.ts';
 export type { MultipartOption } from './server/multipart.ts';
